@@ -30,7 +30,9 @@ This file runs in one of two ways:
   writes engine.json once the engine is
   started and the adapters checked, then chunks/<start>.jsonl for each chunk as it finishes,
   one line per prompt in order (each file written under another name and then renamed, so a
-  file that is there is whole). As a script it runs without the rest of local_llm, so it imports
+  file that is there is whole). With --early before the folder, it starts the engine from
+  early.json before any request exists, and answers request.json once GO is written (early).
+  On an error it writes why into error.txt before it exits. As a script it runs without the rest of local_llm, so it imports
   only the standard library, vLLM, and what vLLM itself installs (transformers, PIL).
 """
 
@@ -41,6 +43,16 @@ import sys
 REQUEST = "request.json"
 ENGINE = "engine.json"
 CHUNKS = "chunks"
+# an engine started early (local_llm.pack): its arguments, written by the caller; STARTED, written
+# by the engine once it has loaded; GO, written by the caller once request.json is whole; STOP,
+# written by the caller when no request is coming
+EARLY = "early.json"
+STARTED = "started"
+GO = "go"
+STOP = "stop"
+EARLY_POLL = 0.5
+# why the engine stopped, written before it exits on an error, so the caller can say
+ERROR = "error.txt"
 # extra keyword arguments for vllm.LLM, as a JSON object (a trial can tune the engine with no
 # code change, e.g. {"max_cudagraph_capture_size": 256}); arguments given in code win over these
 EXTRA_ARGS_ENV = "LOCAL_LLM_VLLM_ARGS"
@@ -135,9 +147,7 @@ def engine_args(
     """
     has_images = any(p["image"] is not None for p in prompts)
     lengths = prompt_lengths(prompts, model, revision)
-    longest = max(
-        n + int(p.get("max_tokens") or max_tokens) for n, p in zip(lengths, prompts)
-    )
+    longest = max(n + int(p.get("max_tokens") or max_tokens) for n, p in zip(lengths, prompts))
     args = {
         "model": model,
         "dtype": "bfloat16",
@@ -266,7 +276,7 @@ def start(
     stop_token_ids=None,
     seed=0,
     engine_args_given=None,
-):  # pylint: disable=too-many-arguments,too-many-locals
+):  # pylint: disable=too-many-arguments
     """Start the engine and check the adapters.
 
     Args:
@@ -283,13 +293,28 @@ def start(
         (llm, sampling, requests, info): the engine, the sampling settings (Sampling),
         {folder: LoRARequest}, and {"engine", "args", "adapter_checks"} for run.json.
     """
-    # pylint: disable-next=import-outside-toplevel
-    from vllm import LLM, SamplingParams
+    from vllm import LLM  # pylint: disable=import-outside-toplevel
 
     args = engine_args(
         prompts, model, max_tokens, revision=revision, seed=seed, given=engine_args_given
     )
     llm = LLM(**args)
+    sampling, requests, info = prepare(
+        llm, prompts, args, max_tokens, temperature, stop_token_ids=stop_token_ids, seed=seed
+    )
+    return llm, sampling, requests, info
+
+
+def prepare(
+    llm, prompts, args, max_tokens, temperature=0.0, *, stop_token_ids=None, seed=0
+):  # pylint: disable=too-many-arguments
+    """On a started engine: the sampling settings, the adapters' LoRA requests, and their check.
+
+    Returns:
+        (sampling, requests, info), as start gives them.
+    """
+    from vllm import SamplingParams  # pylint: disable=import-outside-toplevel
+
     sampling = Sampling(
         SamplingParams,
         temperature=temperature,
@@ -300,7 +325,7 @@ def start(
     requests = lora_requests(adapters_of(prompts))
     checks = check_adapters(llm, prompts, requests, SamplingParams) if requests else {}
     info = {"engine": engine(), "args": args, "adapter_checks": checks}
-    return llm, sampling, requests, info
+    return sampling, requests, info
 
 
 def chunk_starts(count, chunk_size):
@@ -311,8 +336,13 @@ def chunk_starts(count, chunk_size):
     return list(range(0, count, step)), step
 
 
-def chunks(llm, prompts, sampling, requests, chunk_size=None):
+def chunks(llm, prompts, sampling, requests, chunk_size=None, room=None):
     """Generate the replies a chunk at a time, one generate call per chunk on the same engine.
+
+    room is the engine's max_model_len when it was not worked out from these prompts (an engine
+    started early, before they existed: local_llm.pack). vLLM would then cut a reply short where
+    the prompt and its reply limit pass max_model_len, so every prompt is checked as its chunk
+    comes back, and any that did not fit stops the run before its chunk is handed back.
 
     Yields:
         (start, replies): the index of the chunk's first prompt, and its replies in order.
@@ -324,7 +354,23 @@ def chunks(llm, prompts, sampling, requests, chunk_size=None):
         lora = named if any(named) else None
         params = sampling.of(part)
         outputs = llm.generate([vllm_input(p) for p in part], params, lora_request=lora)
+        if room:
+            check_room(part, outputs, sampling.defaults["max_tokens"], room, first)
         yield first, [reply_of(o) for o in outputs]
+
+
+def check_room(part, outputs, max_tokens, room, first):
+    """Raise when a prompt and its reply limit did not fit in max_model_len (room)."""
+    for n, (p, output) in enumerate(zip(part, outputs)):
+        seen = getattr(output, "prompt_token_ids", None)
+        limit = int(p.get("max_tokens") or max_tokens)
+        if seen is not None and len(seen) + limit > room:
+            raise RuntimeError(
+                f"prompt {first + n} has {len(seen)} tokens, and with its reply limit of {limit} "
+                f"it does not fit the early engine's max_model_len of {room}; its reply may have "
+                "been cut short, so nothing from this chunk on is kept. Raise "
+                "LOCAL_LLM_PACK_MAX_MODEL_LEN, or start no engine early (labbook's LABBOOK_PACK_EARLY=0)"
+            )
 
 
 def run(prompts, chunk_size=None, on_chunk=None, **settings):
@@ -389,7 +435,56 @@ def main(folder):
         write_whole(chunk_file(folder, first), "".join(json.dumps(r) + "\n" for r in done))
 
 
+def early(folder):
+    """An engine started before its prompts exist (local_llm.pack's early start).
+
+    It is started with the arguments in early.json, writes STARTED, and waits. When GO is
+    written (request.json is then whole) it answers the request as main does, checking that
+    every prompt fit the engine's max_model_len; when STOP is written, it exits.
+    """
+    import time  # pylint: disable=import-outside-toplevel
+
+    from vllm import LLM  # pylint: disable=import-outside-toplevel
+
+    with open(os.path.join(folder, EARLY), encoding="utf-8") as f:
+        args = json.load(f)
+    llm = LLM(**args)
+    write_whole(os.path.join(folder, STARTED), "")
+    while not os.path.exists(os.path.join(folder, GO)):
+        if os.path.exists(os.path.join(folder, STOP)):
+            return
+        time.sleep(EARLY_POLL)
+    prompts, settings, chunk_size = read_request(folder)
+    os.makedirs(os.path.join(folder, CHUNKS), exist_ok=True)
+    sampling, requests, info = prepare(
+        llm,
+        prompts,
+        args,
+        settings["max_tokens"],
+        settings.get("temperature", 0.0),
+        stop_token_ids=settings.get("stop_token_ids"),
+        seed=settings.get("seed", 0),
+    )
+    info["early"] = True
+    write_whole(os.path.join(folder, ENGINE), json.dumps(info))
+    room = args["max_model_len"]
+    for first, done in chunks(llm, prompts, sampling, requests, chunk_size, room=room):
+        write_whole(chunk_file(folder, first), "".join(json.dumps(r) + "\n" for r in done))
+
+
+def noting_why(answer, folder):
+    """Run answer(folder); on an error, write why into ERROR first, then raise it."""
+    try:
+        answer(folder)
+    except Exception as error:
+        write_whole(os.path.join(folder, ERROR), f"{type(error).__name__}: {error}")
+        raise
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: python vllm_engine.py <request folder>")
-    main(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[1] == "--early":
+        noting_why(early, sys.argv[2])
+    elif len(sys.argv) == 2:
+        noting_why(main, sys.argv[1])
+    else:
+        sys.exit("usage: python vllm_engine.py [--early] <request folder>")

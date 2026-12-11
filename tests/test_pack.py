@@ -47,8 +47,8 @@ class Job(threading.Thread):
             self.error = error
 
 
-class Pack(unittest.TestCase):
-    """A pack in a fake generation venv."""
+class InVenv(unittest.TestCase):
+    """A pack's server in a fake generation venv: the setting and helpers."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
@@ -108,6 +108,10 @@ class Pack(unittest.TestCase):
             job.join(10)
             self.assertFalse(job.is_alive())
 
+
+class Pack(InVenv):
+    """A pack in a fake generation venv."""
+
     def test_one_engine_answers_every_job_in_order(self):
         """Two jobs, each with its own reply limit and chunk size: one engine, their prompts one
         list in the jobs' order, each prompt with its own job's limit, and each job given its
@@ -122,9 +126,7 @@ class Pack(unittest.TestCase):
         # the engine's chunks are the smallest any job asked for: one prompt
         self.assertEqual([c["call"] for c in calls], ["init"] + ["generate"] * 5)
         self.assertEqual(calls[0]["kwargs"]["max_model_len"], 2 + 40)
-        self.assertEqual(
-            [p for c in calls[1:] for p in c["prompts"]], ["a", "b", "c", "d e", "f"]
-        )
+        self.assertEqual([p for c in calls[1:] for p in c["prompts"]], ["a", "b", "c", "d e", "f"])
         limits = [p["max_tokens"] for c in calls[1:] for p in c["each_params"]]
         self.assertEqual(limits, [5, 5, 5, 40, 40])
         stops = [p["stop_token_ids"] for c in calls[1:] for p in c["each_params"]]
@@ -192,6 +194,114 @@ class Pack(unittest.TestCase):
         self.assertEqual(inits, ["m1", "m2"])
         self.assertEqual([g["model"] for g in summary["groups"]], ["m1", "m2"])
         self.assertEqual((first.replies[0].text, second.replies[0].text), ("A", "B"))
+
+
+class EarlyStart(InVenv):
+    """An engine started before the jobs hand their requests in (pack.serve_early)."""
+
+    def setUp(self):
+        super().setUp()
+        self.model = os.path.join(self.tmp.name, "model")
+        os.makedirs(self.model)
+        with open(os.path.join(self.model, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"vision_config": {}, "text_config": {"max_position_embeddings": 1000}}, f)
+        self.round = os.path.join(self.tmp.name, "work", "round-1")
+        self.summary = os.path.join(self.tmp.name, "work", "round-1.json")
+        self.answered = None
+
+    def start_early(self, adapters=()):
+        """serve_early in a thread, as labbook.packrun starts it before the jobs hand in."""
+        os.makedirs(os.path.dirname(self.round), exist_ok=True)
+        plan = os.path.join(self.tmp.name, "work", "early.json")
+        with open(plan, "w", encoding="utf-8") as f:
+            json.dump({"model": self.model, "adapters": list(adapters)}, f)
+
+        def run():
+            self.answered = pack.serve_early(plan, self.round, self.summary)
+
+        server = threading.Thread(target=run, daemon=True)
+        server.start()
+        return server
+
+    def give_round(self, server, folders):
+        """Write the round file, as labbook.packrun does, and wait for the server to end."""
+        with open(self.round, "w", encoding="utf-8") as f:
+            json.dump({"folders": folders}, f)
+        server.join(20)
+        self.assertFalse(server.is_alive())
+        with open(self.summary, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_the_engine_starts_before_the_requests_and_answers_them(self):
+        """The engine is started from the plan while the jobs build their prompts; it then
+        answers them as one engine of their own would, adapter and pictures included."""
+        adapter = make_adapter(self.tmp.name, "adapter", 16)
+        copy = os.path.join(self.tmp.name, "copy")
+        shutil.copytree(adapter, copy)
+        server = self.start_early([adapter])
+        for _ in range(500):  # the engine starts with no request handed in yet
+            if any(c["call"] == "init" for c in (self.calls() if os.path.exists(self.log) else [])):
+                break
+            time.sleep(0.01)
+        first = Job(
+            [{"prompt": "a", "adapter": copy}, {"prompt": "b", "image": Image.new("RGB", (4, 2))}],
+            model=self.model,
+            chunk_size=1,
+        )
+        second = Job(["c d"], model=self.model, max_tokens=7)
+        summary = self.give_round(server, self.handed_in([first, second]))
+        self.finish([first, second])
+        self.assertTrue(self.answered)
+        calls = self.calls()
+        self.assertEqual([c["call"] for c in calls].count("init"), 1)
+        args = calls[0]["kwargs"]
+        self.assertEqual(args["max_model_len"], 1000)
+        self.assertEqual(args["limit_mm_per_prompt"], {"image": 1})
+        self.assertEqual((args["max_loras"], args["max_lora_rank"]), (1, 16))
+        self.assertEqual([r.text for r in first.replies], ["A +lora adapter-1", "B +image 4x2"])
+        self.assertEqual([r.text for r in second.replies], ["C D"])
+        self.assertEqual(list(first.replies.adapter_checks), [copy])
+        group = summary["groups"][0]
+        self.assertTrue(group["early"])
+        self.assertTrue(summary["early"]["used"])
+        self.assertEqual(group["prompts"], 3)
+        self.assertIsNotNone(group["early_engine_loaded_seconds"])
+
+    def test_requests_it_does_not_fit_get_an_engine_of_their_own(self):
+        """Another model than the plan's: the early engine is stopped, and the requests are
+        answered as without an early start."""
+        server = self.start_early()
+        job = Job(["a"], model="elsewhere")
+        summary = self.give_round(server, self.handed_in([job]))
+        self.finish([job])
+        self.assertTrue(self.answered)
+        inits = [c["kwargs"]["model"] for c in self.calls() if c["call"] == "init"]
+        self.assertEqual(inits, [self.model, "elsewhere"])
+        self.assertEqual(job.replies[0].text, "A")
+        self.assertFalse(summary["groups"][0]["early"])
+        self.assertIn("another model", summary["early"]["notes"][0])
+
+    def test_no_requests_stops_the_engine(self):
+        """Every job ended before handing a request in: the engine is stopped, nothing asked."""
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_LOAD_SECONDS": "0.3"}):
+            server = self.start_early()
+            summary = self.give_round(server, [])
+        self.assertTrue(self.answered)
+        self.assertEqual(summary["groups"], [])
+        self.assertNotIn("generate", [c["call"] for c in self.calls()])
+
+    def test_a_prompt_that_does_not_fit_max_model_len_is_never_handed_back(self):
+        """A prompt whose length and reply limit pass the early engine's max_model_len would
+        have its reply cut short: the run stops before that chunk is handed back."""
+        with mock.patch.dict(os.environ, {pack.MAX_LEN_ENV: "8"}):
+            server = self.start_early()
+            fits = Job(["a"], model=self.model, max_tokens=6)
+            too_long = Job(["a b c"], model=self.model, max_tokens=6)
+            summary = self.give_round(server, self.handed_in([fits, too_long]))
+        self.finish([fits, too_long])
+        self.assertFalse(self.answered)
+        self.assertIn("does not fit the early engine", summary["groups"][0]["error"])
+        self.assertIsNotNone(too_long.error)
 
 
 class PromptSampling(unittest.TestCase):

@@ -48,6 +48,23 @@ Starting vLLM takes about five minutes, and one job's prompts may take only a fe
 
 The server puts every job's prompts into one list, job after job, and gives it to one engine in chunks. Each prompt keeps its own job's reply limit, temperature and stop tokens, so jobs with different limits share the engine. As each chunk finishes, the replies go back to the folders they came from, at each job's own chunk size, and the job reads them the way it reads the generation venv's. Because the jobs come one after another in the list, they also finish one after another: a pack stopped part way has its first jobs whole. Copies of the same adapter (the same bytes in different folders, as each job makes its own renamed copy) share one LoRA slot. Requests on another model, revision, seed or engine arguments are answered by an engine of their own, one after another. When the engine stops, every job still waiting gets an error naming why.
 
+#### Starting the engine while the jobs build their prompts (2026-12-11)
+
+In the first pack trial (labbook pack-23e0d7) the six jobs spent about three minutes building their prompts, and only then did the engine start, which took another three. The GPU sat idle through both. So labbook now starts the server as soon as the jobs start, in its early form:
+
+    python -m local_llm.pack --early early.json --round round-1 --summary round-1.json
+
+early.json says what is known before any prompt exists: the model's folder and the adapter folders the jobs' settings name. The server starts an engine from that at once (`vllm_engine.py --early`, in the generation venv) and waits. Once every job still running has handed its request in, labbook writes the round file, `{"folders": [...]}`, and the waiting engine answers them as before. The GPU is then idle for whichever is longer, the prompts or the engine's start, not both.
+
+Most of what the engine needs is known early. The adapters' count and largest rank come from the folders the settings name; the jobs' own copies are renamed copies of the same weights, with the same rank. The seed is 0, with no revision and no engine arguments in code, as `generate()` gives them by default. Two things a cold engine works out from the prompts are set from the model instead:
+
+- pictures: one per prompt is allowed when the model's config.json has a `vision_config`, so a text-only pack on a picture-and-text model reserves the small room for one picture it won't use;
+- `max_model_len`: a cold engine uses the longest prompt plus its reply limit. The early engine uses the model's own context length, at most `LOCAL_LLM_PACK_MAX_MODEL_LEN` (32768). That only sets how long a sequence may grow, not what any reply says. Because vLLM would cut a reply short where a prompt and its reply limit pass it, every prompt's length is checked against it as its chunk comes back, and the run stops, naming the prompt, before such a chunk is handed back.
+
+When the requests don't fit the early engine (another model, a seed or engine arguments given in code, pictures on a model without a vision part, a reply limit at or over `max_model_len`, more adapters or a larger rank than it has room for), it is stopped and they get an engine of their own, exactly as without an early start; the summary's `early.notes` says why. An early engine that could not start, or ended while waiting, has the same outcome. When every job ends without handing a request in, labbook writes an empty round, and the engine is stopped. To start no engine early, set `LABBOOK_PACK_EARLY=0` in the job's environment (labbook).
+
+The summary then also has, for the group the early engine answered, `early: true`, `early_engine_loaded_seconds` (when it had loaded) and `requests_seconds` (when the round came); `engine_ready_seconds` is when it had the requests and had checked their adapters, which is when generating starts.
+
 ## The generation venv
 
 vLLM lives in a venv of its own. introspection's venv is Python 3.10 with torch 2.14.1; vLLM 0.35.0 needs Python 3.11 or newer and pins torch 2.14.0, so the two can't share one venv. The job runs in the project's venv as before. `generate()` writes the prompts (pictures as PNG, which keeps every pixel) to a temporary folder and runs `local_llm/vllm_engine.py` on it with the generation venv's Python, then reads the replies back.

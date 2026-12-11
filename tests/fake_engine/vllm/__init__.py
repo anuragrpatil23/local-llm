@@ -6,7 +6,9 @@ reach the length limit. FAKE_VLLM_FAIL_AFTER=n makes every generate call after t
 A prompt asked with an adapter gets " +lora <name>" added. With logprobs
 (the adapter check), the first token's log-probabilities are -1, -2, -3 ..., moved by an
 adapter by the number in its folder's fake-effect.txt (1.0 when there is none). FAKE_VLLM_LOG,
-when set, is a file each call is appended to as JSON.
+when set, is a file each call is appended to as JSON. FAKE_VLLM_LOAD_SECONDS makes starting
+the engine take that long. Each output's prompt_token_ids has one token per word, and 100 for a
+picture, as the stand-in for transformers counts them.
 """
 
 import json
@@ -54,12 +56,16 @@ def _effect(lora):
 
 
 class _Output:  # pylint: disable=too-few-public-methods
-    def __init__(self, done):
+    def __init__(self, done, prompt_tokens=0):
         self.outputs = [done]
+        self.prompt_token_ids = [0] * prompt_tokens
 
 
 class LLM:
     def __init__(self, **kwargs):
+        import time  # pylint: disable=import-outside-toplevel
+
+        time.sleep(float(os.environ.get("FAKE_VLLM_LOAD_SECONDS") or 0))
         _log({"call": "init", "kwargs": kwargs})
         self.calls = 0
 
@@ -98,8 +104,9 @@ class LLM:
             text = given["prompt"].upper() + (f" +image {size[0]}x{size[1]}" if size else "")
             if lora:
                 text += f" +lora {lora.lora_name}"
+            seen = len(given["prompt"].split()) + (100 if size else 0)
             if n % 2 == 0:
-                out.append(_Output(_Done(text, [n, n + 1], "stop", 99)))
+                out.append(_Output(_Done(text, [n, n + 1], "stop", 99), seen))
             else:
-                out.append(_Output(_Done(text, [n, n + 1, n + 2], "length", None)))
+                out.append(_Output(_Done(text, [n, n + 1, n + 2], "length", None), seen))
         return out

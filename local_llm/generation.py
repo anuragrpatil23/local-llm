@@ -280,27 +280,43 @@ def run_in_venv(
     python = os.path.join(venv, "bin", "python")
     if not os.path.exists(python):
         raise RuntimeError(f"{VENV_ENV}={venv} has no bin/python")
-    starts, _ = vllm_engine.chunk_starts(len(prompts), chunk_size)
     with tempfile.TemporaryDirectory(prefix="local-llm-") as folder:
         write_request(folder, prompts, settings, chunk_size)
         with subprocess.Popen([python, vllm_engine.__file__, folder], env=child_env(venv)) as child:
-            delivered = 0
-            try:
-                while child.poll() is None:
-                    on_engine = engine_seen(folder, on_engine)
-                    delivered = read_finished_chunks(folder, starts, delivered, take)
-                    time.sleep(POLL_SECONDS)
-            finally:
-                if child.poll() is None:  # stopped from here (an error in take, a signal)
-                    child.kill()
-                    child.wait()
-            engine_seen(folder, on_engine)
+            follow(child, folder, len(prompts), chunk_size, take, on_engine, f"vLLM in {venv}")
+
+
+def follow(
+    child, folder, count, chunk_size, take, on_engine=None, what="vLLM"
+):  # pylint: disable=too-many-arguments
+    """Hand over each chunk the engine's process (child) writes into folder, in order, while it
+    runs and once it has ended; raise when it ended without every chunk. A child still running
+    when this stops (an error in take, a signal) is killed."""
+    starts, _ = vllm_engine.chunk_starts(count, chunk_size)
+    delivered = 0
+    try:
+        while child.poll() is None:
+            on_engine = engine_seen(folder, on_engine)
             delivered = read_finished_chunks(folder, starts, delivered, take)
-        if child.returncode != 0:
-            raise RuntimeError(
-                f"vLLM in {venv} stopped with exit status {child.returncode} after "
-                f"{delivered} of {len(starts)} chunks"
-            )
+            if delivered == len(starts):
+                break
+            time.sleep(POLL_SECONDS)
+        child.wait()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    engine_seen(folder, on_engine)
+    delivered = read_finished_chunks(folder, starts, delivered, take)
+    if child.returncode != 0 or delivered != len(starts):
+        why = ""
+        if os.path.exists(os.path.join(folder, vllm_engine.ERROR)):
+            with open(os.path.join(folder, vllm_engine.ERROR), encoding="utf-8") as f:
+                why = ": " + f.read().strip()
+        raise RuntimeError(
+            f"{what} stopped with exit status {child.returncode} after "
+            f"{delivered} of {len(starts)} chunks{why}"
+        )
 
 
 def run_in_pack(pack_dir, prompts, settings, chunk_size, take):
