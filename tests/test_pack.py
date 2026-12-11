@@ -267,6 +267,52 @@ class EarlyStart(InVenv):
         self.assertEqual(group["prompts"], 3)
         self.assertIsNotNone(group["early_engine_loaded_seconds"])
 
+    def test_an_adapter_that_fails_its_check_fails_only_its_own_requests(self):
+        """The early engine, as labbook runs it: one job's adapter changes nothing. Its request
+        gets FAILED with the check's message (the job ends with that error); the other jobs,
+        on another adapter and on none, are answered whole, and no probe is written as a
+        reply. The summary names the adapter and has the times."""
+        good = make_adapter(self.tmp.name, "good", 16)
+        dead = make_adapter(self.tmp.name, "dead", 16)
+        with open(os.path.join(dead, "fake-effect.txt"), "w", encoding="utf-8") as f:
+            f.write("0.0")
+        with open(os.path.join(dead, "adapter_model.safetensors"), "wb") as f:
+            f.write(b"other weights")  # not a copy of good, so a slot of its own
+        server = self.start_early([good, dead])
+        first = Job([{"prompt": "a", "adapter": good}, "b"], model=self.model, chunk_size=1)
+        broken = Job(
+            [{"prompt": "c", "adapter": dead}, {"prompt": "d", "adapter": dead}],
+            model=self.model,
+        )
+        last = Job(["e f"], model=self.model)
+        summary = self.give_round(server, self.handed_in([first, broken, last]))
+        self.finish([first, broken, last])
+        self.assertTrue(self.answered)
+        self.assertIsNone(first.error)
+        self.assertEqual([r.text for r in first.replies], ["A +lora adapter-1", "B"])
+        self.assertEqual(
+            first.replies.adapter_checks, {good: {"prompts": 1, "largest_difference": 1.0}}
+        )
+        self.assertEqual([r.text for r in last.replies], ["E F"])
+        self.assertIn(f"the adapter {dead} did not change the model", str(broken.error))
+        self.assertIsNone(broken.replies)
+        calls = self.calls()
+        self.assertNotIn("generate", [c["call"] for c in calls])
+        self.assertEqual(calls[1]["params"]["max_tokens"], 1)  # the probes first
+        group = summary["groups"][0]
+        self.assertIsNone(group["error"])
+        self.assertEqual(group["failed_adapters"], [dead])
+        for name in (
+            "reading_prompts_seconds",
+            "writing_request_seconds",
+            "engine_ready_seconds",
+            "adapters_checked_seconds",
+            "first_reply_seconds",
+            "first_chunk_seconds",
+        ):
+            self.assertIsNotNone(group[name], name)
+        self.assertLessEqual(group["engine_ready_seconds"], group["first_chunk_seconds"])
+
     def test_requests_it_does_not_fit_get_an_engine_of_their_own(self):
         """Another model than the plan's: the early engine is stopped, and the requests are
         answered as without an early start."""

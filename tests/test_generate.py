@@ -116,7 +116,8 @@ class InProcess(unittest.TestCase):
 
     def test_adapters_per_prompt(self):
         """Two adapters and none, mixed: LoRA on with room for both at a rank vLLM allows, each
-        adapter checked first, then each prompt asked with its own."""
+        adapter's probes put into the stream first and the prompts right behind them, with no
+        wait for the check in between, then each prompt asked with its own."""
         with tempfile.TemporaryDirectory() as tmp:
             one, two = make_adapter(tmp, "one", 100), make_adapter(tmp, "two", 16)
             prompts = [
@@ -130,31 +131,32 @@ class InProcess(unittest.TestCase):
         self.assertEqual(
             (args["enable_lora"], args["max_loras"], args["max_lora_rank"]), (True, 2, 128)
         )
-        generates = [c for c in self.vllm.CALLS if c["call"] == "generate"]
-        # the check: base and adapter on the adapter's first two prompts, for each adapter
+        calls = self.vllm.CALLS
+        self.assertEqual([c["call"] for c in calls], ["init", "enqueue", "enqueue"])
+        # the probes: base and adapter on each adapter's first two prompts, one token each
+        probes = calls[1]
+        self.assertEqual(probes["prompts"], ["a", "d", "a", "d", "c", "c"])
+        self.assertEqual(probes["loras"], [None, None, "adapter-1", "adapter-1", None, "adapter-2"])
+        self.assertEqual(probes["params"]["max_tokens"], 1)
+        self.assertTrue(probes["params"]["logprobs"])
+        self.assertEqual(calls[2]["loras"], ["adapter-1", None, "adapter-2", "adapter-1"])
         self.assertEqual(
-            [(c["prompts"], c["loras"]) for c in generates[:4]],
-            [
-                (["a", "d"], [None, None]),
-                (["a", "d"], ["adapter-1", "adapter-1"]),
-                (["c"], [None]),
-                (["c"], ["adapter-2"]),
-            ],
+            [r.text for r in replies],
+            ["A +lora adapter-1", "B", "C +lora adapter-2", "D +lora adapter-1"],
         )
-        enqueued = [c for c in self.vllm.CALLS if c["call"] == "enqueue"]
-        self.assertEqual(enqueued[0]["loras"], ["adapter-1", None, "adapter-2", "adapter-1"])
-        self.assertEqual(replies[0].text, "A +lora adapter-1")
-        self.assertEqual(replies[1].text, "B")
         self.assertEqual(replies.adapter_checks[one], {"prompts": 2, "largest_difference": 1.0})
+        self.assertEqual(replies.adapter_checks[two], {"prompts": 1, "largest_difference": 1.0})
 
     def test_an_adapter_that_changes_nothing_stops_the_run(self):
+        """Outside a pack, a failed check still stops the run, and no reply is handed back."""
+        seen = []
         with tempfile.TemporaryDirectory() as tmp:
             dead = make_adapter(tmp, "dead", 8, effect=0.0)
             with self.assertRaises(RuntimeError) as caught:
-                generate([{"prompt": "a", "adapter": dead}, "b"], "m", 5)
+                generate([{"prompt": "a", "adapter": dead}, "b"], "m", 5, on_chunk=seen.append)
         self.assertIn("did not change the model", str(caught.exception))
-        generates = [c for c in self.vllm.CALLS if c["call"] == "generate"]
-        self.assertEqual(len(generates), 2)  # the check alone; no reply was made
+        self.assertEqual(seen, [])
+        self.assertNotIn("generate", [c["call"] for c in self.vllm.CALLS])
 
 
 def make_adapter(folder, name, rank, effect=None):
@@ -178,11 +180,22 @@ class Stream(unittest.TestCase):
             self.kwargs = kwargs
 
     class Output:  # pylint: disable=too-few-public-methods
-        def __init__(self, request_id, prompt):
+        """A finished request; a probe (logprobs asked) has its first token's log-probabilities,
+        -1, -2, -3 ..., with the odd tokens moved by the adapter's effect."""
+
+        def __init__(self, request_id, prompt, probe=False, moved=0.0):
             self.request_id, self.finished, self.prompt = request_id, True, prompt
             done = mock.Mock(text=prompt.upper(), token_ids=[1], finish_reason="length")
             done.stop_reason = None
+            done.logprobs = None
+            if probe:
+                done.logprobs = [
+                    {t: mock.Mock(logprob=-(t + 1) - moved * (t % 2)) for t in range(5)}
+                ]
             self.outputs = [done]
+
+    # how far each fake LoRA request moves the log-probabilities
+    EFFECT = {"LORA": 1.0, "DEAD": 0.0}
 
     class LLM:
         """Finishes two requests a step, the newest first, so later replies come in first."""
@@ -199,10 +212,11 @@ class Stream(unittest.TestCase):
                 ids.append(f"{self.number}-abcd1234")
                 lora = lora_request[n] if isinstance(lora_request, list) else lora_request
                 each = params[n] if isinstance(params, list) else params
-                self.waiting.append((str(self.number), given["prompt"]))
+                probe = bool(each.kwargs.get("logprobs"))
+                self.waiting.append((str(self.number), given["prompt"], probe, lora))
                 self.events.append(
                     (
-                        "add",
+                        "probe" if probe else "add",
                         given["prompt"],
                         each.kwargs["max_tokens"],
                         each.kwargs.get("stop_token_ids"),
@@ -214,21 +228,43 @@ class Stream(unittest.TestCase):
         def has_unfinished_requests(self):
             return bool(self.waiting)
 
-        def step(self):
-            done, self.waiting = self.waiting[-2:], self.waiting[:-2]
-            return [Stream.Output(rid, prompt) for rid, prompt in reversed(done)]
+        def abort_request(self, request_ids, internal=False):
+            assert internal is True
+            gone = {r.split("-", 1)[0] for r in request_ids}
+            self.events.append(("abort", sorted(p for rid, p, _, _ in self.waiting if rid in gone)))
+            self.waiting = [w for w in self.waiting if w[0] not in gone]
 
-    def run_stream(self, prompts, chunk_size, ahead):
+        oldest_first = False  # finish the oldest requests first instead
+
+        def step(self):
+            if self.oldest_first:
+                done, self.waiting = list(reversed(self.waiting[:2])), self.waiting[2:]
+            else:
+                done, self.waiting = self.waiting[-2:], self.waiting[:-2]
+            out = []
+            for rid, prompt, probe, lora in reversed(done):
+                self.events.append(("finish", prompt, probe))
+                moved = Stream.EFFECT.get(lora, 0.0)
+                out.append(Stream.Output(rid, prompt, probe, moved))
+            return out
+
+    oldest_first = False
+
+    def run_stream(
+        self, prompts, chunk_size, ahead, requests=None, info=None, keep_going=False
+    ):  # pylint: disable=too-many-arguments
         from local_llm import vllm_engine  # pylint: disable=import-outside-toplevel
 
         events = []
         llm = self.LLM(events)
+        llm.oldest_first = self.oldest_first
         sampling = vllm_engine.Sampling(self.Params, max_tokens=5, temperature=0.0)
+        requests = {"/lora": "LORA"} if requests is None else requests
         with mock.patch.dict(os.environ, {vllm_engine.AHEAD_ENV: str(ahead)}):
             for first, replies in vllm_engine.chunks(
-                llm, prompts, sampling, {"/lora": "LORA"}, chunk_size
+                llm, prompts, sampling, requests, chunk_size, info=info, keep_going=keep_going
             ):
-                events.append(("chunk", first, [r["text"] for r in replies]))
+                events.append(("chunk", first, [r.get("text", r.get("failed")) for r in replies]))
         return events
 
     def test_chunks_in_order_with_their_own_limits(self):
@@ -264,6 +300,117 @@ class Stream(unittest.TestCase):
         self.assertLess(order.index("e"), order.index("chunk 2"))
         self.assertEqual(
             [e[2] for e in events if e[0] == "chunk"], [["A", "B"], ["C", "D"], ["E", "F"]]
+        )
+
+    def test_the_check_runs_alongside_generating(self):
+        """The probes go in first and the prompts right behind them: replies finish before the
+        check is in, no chunk is handed back until it is, and no probe is handed back as a
+        reply. The check's record has the shape run.json keeps."""
+        prompts = [
+            {"prompt": "a", "image": None, "adapter": "/lora"},
+            {"prompt": "b", "image": None},
+            {"prompt": "c", "image": None, "adapter": "/lora"},
+            {"prompt": "d", "image": None, "adapter": "/lora"},
+        ]
+        info = {"adapter_checks": None}
+        events = self.run_stream(prompts, chunk_size=2, ahead=8, info=info)
+        kinds = [e[0] for e in events]
+        # every probe is added before any prompt, and no prompt waits for a probe to finish
+        self.assertEqual(kinds[:8], ["probe"] * 4 + ["add"] * 4)
+        finished = [(e[1], e[2]) for e in events if e[0] == "finish"]
+        last_probe = max(i for i, (_, probe) in enumerate(finished) if probe)
+        first_reply = min(i for i, (_, probe) in enumerate(finished) if not probe)
+        self.assertLess(first_reply, last_probe)
+        self.assertGreater(
+            kinds.index("chunk"), max(i for i, e in enumerate(events) if e[0] == "finish" and e[2])
+        )
+        chunks = [e[1:] for e in events if e[0] == "chunk"]
+        self.assertEqual(chunks, [(0, ["A", "B"]), (2, ["C", "D"])])
+        self.assertEqual(
+            info["adapter_checks"], {"/lora": {"prompts": 2, "largest_difference": 1.0}}
+        )
+        self.assertIn("adapters_checked_at", info["times"])
+        self.assertIn("first_reply_at", info["times"])
+
+    def test_a_failed_adapter_fails_only_its_own_prompts(self):
+        """keep_going (a pack's): an adapter that fails the check has its prompts in the engine
+        aborted and its later prompts never added; each comes back as {"failed": why}, and the
+        other prompts are answered."""
+        prompts = [
+            {"prompt": "a", "image": None, "adapter": "/dead"},
+            {"prompt": "b", "image": None},
+            {"prompt": "c", "image": None, "adapter": "/dead"},
+            {"prompt": "d", "image": None, "adapter": "/lora"},
+            {"prompt": "e", "image": None},
+            {"prompt": "f", "image": None, "adapter": "/dead"},
+        ]
+        self.oldest_first = True
+        info = {"adapter_checks": None}
+        events = self.run_stream(
+            prompts,
+            chunk_size=2,
+            ahead=4,
+            requests={"/dead": "DEAD", "/lora": "LORA"},
+            info=info,
+            keep_going=True,
+        )
+        self.assertIn(("abort", ["a", "c"]), events)
+        self.assertNotIn("f", [e[1] for e in events if e[0] == "add"])
+        chunks = {e[1]: e[2] for e in events if e[0] == "chunk"}
+        self.assertEqual(chunks[0][1], "B")
+        self.assertEqual((chunks[2][1], chunks[4][0]), ("D", "E"))
+        for why in (chunks[0][0], chunks[2][0], chunks[4][1]):
+            self.assertIn("the adapter /dead did not change the model", why)
+        self.assertEqual(info["adapter_checks"]["/dead"], {"prompts": 2, "largest_difference": 0.0})
+        # finishing the newest first, the adapter's prompts finish before its probes do: their
+        # replies are still never handed back
+        self.oldest_first = False
+        events = self.run_stream(
+            prompts,
+            chunk_size=2,
+            ahead=4,
+            requests={"/dead": "DEAD", "/lora": "LORA"},
+            keep_going=True,
+        )
+        finished = [e[1] for e in events if e[0] == "finish" and not e[2]]
+        self.assertIn("a", finished)
+        chunks = {e[1]: e[2] for e in events if e[0] == "chunk"}
+        self.assertEqual([chunks[0][1], chunks[2][1], chunks[4][0]], ["B", "D", "E"])
+        for why in (chunks[0][0], chunks[2][0], chunks[4][1]):
+            self.assertIn("the adapter /dead did not change the model", why)
+
+    def test_a_failed_adapter_stops_the_stream_without_keep_going(self):
+        prompts = [
+            {"prompt": "a", "image": None, "adapter": "/dead"},
+            {"prompt": "b", "image": None},
+        ]
+        with self.assertRaises(RuntimeError) as caught:
+            self.run_stream(prompts, chunk_size=1, ahead=4, requests={"/dead": "DEAD"})
+        self.assertIn("did not change the model", str(caught.exception))
+
+    def test_stream_off_checks_the_adapters_first(self):
+        """Without the stream the check runs before generating, as it did before."""
+        from local_llm import vllm_engine  # pylint: disable=import-outside-toplevel
+
+        order = []
+
+        def answer(inputs, params, lora_request=None, use_tqdm=True):  # pylint: disable=W0613
+            probe = bool(params.kwargs.get("logprobs")) if not isinstance(params, list) else False
+            order.append("probe" if probe else "generate")
+            moved = 1.0 if probe and lora_request else 0.0
+            return [self.Output(str(n), i["prompt"], probe, moved) for n, i in enumerate(inputs)]
+
+        llm = mock.Mock(spec=["generate"])
+        llm.generate.side_effect = answer
+        sampling = vllm_engine.Sampling(self.Params, max_tokens=5)
+        prompts = [{"prompt": "a", "image": None, "adapter": "/lora"}]
+        info = {}
+        with mock.patch.dict(os.environ, {vllm_engine.STREAM_ENV: "0"}):
+            got = list(vllm_engine.chunks(llm, prompts, sampling, {"/lora": "LORA"}, 1, info=info))
+        self.assertEqual(order, ["probe", "probe", "generate"])
+        self.assertEqual([r["text"] for _, rs in got for r in rs], ["A"])
+        self.assertEqual(
+            info["adapter_checks"], {"/lora": {"prompts": 1, "largest_difference": 1.0}}
         )
 
     def test_stream_off_is_one_generate_call_per_chunk(self):

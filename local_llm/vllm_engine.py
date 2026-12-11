@@ -20,10 +20,29 @@ call, and the GPU sat part empty at the end of every chunk while its longest rep
 A prompt may name a LoRA adapter (a folder vLLM can load: adapter_config.json and
 adapter_model.safetensors, its weights named as vLLM's model names its layers). The engine is
 then started with LoRA on, room for every adapter the prompts name at once, and the rank of the
-largest. Before any reply is made, each adapter is checked: on a few of its own prompts, the
-log-probabilities of the first token with the adapter must differ from the base model's by at
-least ADAPTER_MIN_DIFFERENCE somewhere. A LoRA whose weights found no layer, or a fresh one that
-was never trained, leaves them the same, and the run stops instead of running untrained.
+largest. Each adapter is checked: on a few of its own prompts, the log-probabilities of the
+first token with the adapter must differ from the base model's by at least
+ADAPTER_MIN_DIFFERENCE somewhere. A LoRA whose weights found no layer, or a fresh one that was
+never trained, leaves them the same, and its replies are never handed back.
+
+In the stream (2026-12-11), the check runs alongside generating rather than before it. Its
+probes (each of those prompts once without the adapter and once with it, one token each, with
+log-probabilities) go into the stream first, the real prompts right behind them, so the GPU
+starts on the real prompts at once instead of waiting about two minutes for the probes, one
+adapter after another (pack-da1efc). The probes' replies are only used for the check; they are
+never handed back as replies. No chunk is handed back until every adapter's check is in, so
+info["adapter_checks"] is whole by the first chunk. An adapter that fails stops the run, as
+before, unless keep_going is set (a pack): then only its own prompts fail. Their requests still
+in the engine are aborted, its prompts not yet added are never added, and each of them comes
+back as {"failed": why} instead of a reply, while every other prompt goes on. Without the stream
+(LOCAL_LLM_VLLM_STREAM=0, or a vLLM without LLM.enqueue) the check runs before generating, one
+adapter after another, as it did before (check_adapters), and a failure always stops the run.
+
+info["times"] records, for the pack's summary, how long reading the prompts in took
+(reading_prompts_seconds, when this file read them), and the clock time (time.time()) when the
+first reply came back (first_reply_at) and when every adapter had been checked
+(adapters_checked_at). vLLM gives a reply back only once it is finished, so the first reply is
+the first whole reply, not the first token.
 
 This file runs in one of two ways:
 
@@ -33,11 +52,13 @@ This file runs in one of two ways:
       <venv>/bin/python vllm_engine.py <request folder>
 
   It reads request.json (and the pictures in images/, or wherever an absolute path names them),
-  writes engine.json once the engine is
-  started and the adapters checked, then chunks/<start>.jsonl for each chunk as it finishes,
-  one line per prompt in order (each file written under another name and then renamed, so a
-  file that is there is whole). With --early before the folder, it starts the engine from
-  early.json before any request exists, and answers request.json once GO is written (early).
+  writes engine.json once the engine is started and generating begins (adapter_checks None
+  until the check is in), then, for each chunk as it finishes, engine.json again (the checks
+  and times now in it) and chunks/<start>.jsonl, one line per prompt in order (each file written
+  under another name and then renamed, so a file that is there is whole). request.json's
+  "keep_going" (a pack's) is chunks' keep_going. With --early before the folder, it starts
+  the engine from early.json before any request exists, and answers request.json once GO is
+  written (early).
   On an error it writes why into error.txt before it exits. As a script it runs without the rest of local_llm, so it imports
   only the standard library, vLLM, and what vLLM itself installs (transformers, PIL).
 """
@@ -45,6 +66,7 @@ This file runs in one of two ways:
 import json
 import os
 import sys
+import time
 
 REQUEST = "request.json"
 ENGINE = "engine.json"
@@ -226,9 +248,29 @@ def first_token_difference(base, tuned):
     return max(abs(before[t] - after[t]) for t in shared)
 
 
+def adapter_failure(folder, prompts, largest):
+    """Why an adapter failed the check: the message a run stops with, or a pack's request gets."""
+    return (
+        f"the adapter {folder} did not change the model: on {prompts} of its "
+        f"prompts the first token's log-probabilities moved by {largest:.6f} at most "
+        f"(at least {ADAPTER_MIN_DIFFERENCE} expected). Its weights may not have found "
+        "their layers; no reply asked with it was kept"
+    )
+
+
+def probes_of(prompts, folder):
+    """The prompts an adapter is checked on: the first ADAPTER_CHECK_PROMPTS that name it."""
+    return [vllm_input(p) for p in prompts if p.get("adapter") == folder][:ADAPTER_CHECK_PROMPTS]
+
+
+def check_params(sampling_params):
+    """The check's sampling settings: one greedy token, with the most likely tokens' log-probs."""
+    return sampling_params(temperature=0.0, max_tokens=1, logprobs=ADAPTER_CHECK_TOP)
+
+
 def check_adapters(llm, prompts, requests, sampling_params):
-    """Check that every adapter changes the model; stop if any doesn't (see the module's
-    docstring).
+    """Check, before generating, that every adapter changes the model; stop if any doesn't (the
+    module's docstring). The stream checks them alongside generating instead (AdapterCheck).
 
     Args:
         llm: the started engine.
@@ -242,23 +284,74 @@ def check_adapters(llm, prompts, requests, sampling_params):
     Raises:
         RuntimeError: for an adapter that left the first token's log-probabilities as they are.
     """
-    params = sampling_params(temperature=0.0, max_tokens=1, logprobs=ADAPTER_CHECK_TOP)
+    params = check_params(sampling_params)
     found = {}
     for folder, request in requests.items():
-        probes = [vllm_input(p) for p in prompts if p.get("adapter") == folder]
-        probes = probes[:ADAPTER_CHECK_PROMPTS]
+        probes = probes_of(prompts, folder)
         base = llm.generate(probes, params, use_tqdm=False)
         tuned = llm.generate(probes, params, lora_request=request, use_tqdm=False)
         largest = max(first_token_difference(b, t) for b, t in zip(base, tuned))
         found[folder] = {"prompts": len(probes), "largest_difference": round(largest, 6)}
         if largest < ADAPTER_MIN_DIFFERENCE:
-            raise RuntimeError(
-                f"the adapter {folder} did not change the model: on {len(probes)} of its "
-                f"prompts the first token's log-probabilities moved by {largest:.6f} at most "
-                f"(at least {ADAPTER_MIN_DIFFERENCE} expected). Its weights may not have found "
-                "their layers; nothing was generated"
-            )
+            raise RuntimeError(adapter_failure(folder, len(probes), largest))
     return found
+
+
+class AdapterCheck:
+    """The adapter check, run in the stream alongside generating (the module's docstring).
+
+    enqueue puts every adapter's probes into the engine, each prompt once without the adapter
+    and once with it; take is given each finished output whose id is one of theirs (owns), and
+    gives back the folder of an adapter once all of its probes are in, its result then in found
+    and, when it failed, why in failed.
+    """
+
+    def __init__(self, prompts, requests, sampling_params):
+        self.requests = requests
+        self.params = check_params(sampling_params)
+        # every adapter in requests is named by some prompt (lora_requests(adapters_of(...)))
+        self.probes = {f: probes_of(prompts, f) for f in requests if probes_of(prompts, f)}
+        self.waiting = {}  # a probe's id: (its adapter's folder, which probe, 0 base or 1 tuned)
+        self.got = {folder: {} for folder in requests}  # folder: {(which, 0 or 1): output}
+        self.found = {}  # folder: {"prompts", "largest_difference"}, as check_adapters gives
+        self.failed = {}  # folder: why
+
+    def enqueue(self, llm):
+        """Put every probe into the engine, in one call, ahead of anything else."""
+        inputs, loras, keys = [], [], []
+        for folder, probes in self.probes.items():
+            for tuned in (0, 1):
+                for which, probe in enumerate(probes):
+                    inputs.append(probe)
+                    loras.append(self.requests[folder] if tuned else None)
+                    keys.append((folder, which, tuned))
+        ids = llm.enqueue(inputs, self.params, lora_request=loras, use_tqdm=False)
+        if len(ids) != len(inputs):
+            raise RuntimeError(f"vLLM took {len(ids)} of the {len(inputs)} adapter probes given")
+        for request_id, key in zip(ids, keys):
+            self.waiting[external_id(request_id)] = key
+
+    def owns(self, request_id):
+        """Whether a request (by the id its output carries) is one of the probes."""
+        return request_id in self.waiting
+
+    def take(self, request_id, output):
+        """Keep a finished probe; give its adapter's folder once all its probes are in."""
+        folder, which, tuned = self.waiting.pop(request_id)
+        got = self.got[folder]
+        got[(which, tuned)] = output
+        count = len(self.probes[folder])
+        if len(got) < 2 * count:
+            return None
+        largest = max(first_token_difference(got[(n, 0)], got[(n, 1)]) for n in range(count))
+        self.found[folder] = {"prompts": count, "largest_difference": round(largest, 6)}
+        if largest < ADAPTER_MIN_DIFFERENCE:
+            self.failed[folder] = adapter_failure(folder, count, largest)
+        return folder
+
+    def done(self):
+        """Whether every adapter has been checked."""
+        return len(self.found) == len(self.probes)
 
 
 class Sampling:  # pylint: disable=too-few-public-methods
@@ -288,7 +381,7 @@ def start(
     seed=0,
     engine_args_given=None,
 ):  # pylint: disable=too-many-arguments
-    """Start the engine and check the adapters.
+    """Start the engine; chunks checks the adapters as it generates.
 
     Args:
         prompts: dicts with "prompt", "image" and "adapter" (a folder or None).
@@ -302,7 +395,9 @@ def start(
 
     Returns:
         (llm, sampling, requests, info): the engine, the sampling settings (Sampling),
-        {folder: LoRARequest}, and {"engine", "args", "adapter_checks"} for run.json.
+        {folder: LoRARequest}, and {"engine", "args", "adapter_checks", "times"}, the first
+        three for run.json (adapter_checks None until chunks has checked them; {} without
+        adapters).
     """
     from vllm import LLM  # pylint: disable=import-outside-toplevel
 
@@ -311,15 +406,16 @@ def start(
     )
     llm = LLM(**args)
     sampling, requests, info = prepare(
-        llm, prompts, args, max_tokens, temperature, stop_token_ids=stop_token_ids, seed=seed
+        prompts, args, max_tokens, temperature, stop_token_ids=stop_token_ids, seed=seed
     )
     return llm, sampling, requests, info
 
 
 def prepare(
-    llm, prompts, args, max_tokens, temperature=0.0, *, stop_token_ids=None, seed=0
+    prompts, args, max_tokens, temperature=0.0, *, stop_token_ids=None, seed=0
 ):  # pylint: disable=too-many-arguments
-    """On a started engine: the sampling settings, the adapters' LoRA requests, and their check.
+    """For a started engine: the sampling settings and the adapters' LoRA requests. The adapters
+    are checked by chunks, as it generates; info["adapter_checks"] is None until then.
 
     Returns:
         (sampling, requests, info), as start gives them.
@@ -334,8 +430,12 @@ def prepare(
         seed=seed,
     )
     requests = lora_requests(adapters_of(prompts))
-    checks = check_adapters(llm, prompts, requests, SamplingParams) if requests else {}
-    info = {"engine": engine(), "args": args, "adapter_checks": checks}
+    info = {
+        "engine": engine(),
+        "args": args,
+        "adapter_checks": None if requests else {},
+        "times": {},
+    }
     return sampling, requests, info
 
 
@@ -347,28 +447,53 @@ def chunk_starts(count, chunk_size):
     return list(range(0, count, step)), step
 
 
-def chunks(llm, prompts, sampling, requests, chunk_size=None, room=None):
-    """Generate the replies and hand them back a chunk at a time, in order (the module's
-    docstring): one stream of requests in the engine (stream), or, with LOCAL_LLM_VLLM_STREAM=0
-    or a vLLM without LLM.enqueue, one generate call per chunk (one_call_per_chunk).
+class Failed:  # pylint: disable=too-few-public-methods
+    """In place of vLLM's output: a prompt whose adapter failed the check, and why."""
+
+    def __init__(self, why):
+        self.why = why
+
+
+def chunks(
+    llm, prompts, sampling, requests, chunk_size=None, room=None, *, info=None, keep_going=False
+):  # pylint: disable=too-many-arguments
+    """Check the adapters, generate the replies and hand them back a chunk at a time, in order
+    (the module's docstring): one stream of requests in the engine (stream), or, with
+    LOCAL_LLM_VLLM_STREAM=0 or a vLLM without LLM.enqueue, the check first and then one generate
+    call per chunk (one_call_per_chunk).
 
     room is the engine's max_model_len when it was not worked out from these prompts (an engine
     started early, before they existed: local_llm.pack). vLLM would then cut a reply short where
     the prompt and its reply limit pass max_model_len, so every prompt is checked as its chunk
     comes back, and any that did not fit stops the run before its chunk is handed back.
 
+    info is start's info: the adapter checks go into its "adapter_checks" before the first chunk
+    is handed back, and the times into its "times". keep_going (a pack's): an adapter that fails
+    the check fails only its own prompts, each handed back as {"failed": why}; without it, the
+    run stops.
+
     Yields:
         (start, replies): the index of the chunk's first prompt, and its replies in order.
     """
+    info = {} if info is None else info
+    times = info.setdefault("times", {})
     streamed = os.environ.get(STREAM_ENV, "1") != "0" and hasattr(llm, "enqueue")
-    each = stream if streamed else one_call_per_chunk
-    for first, part, outputs in each(llm, prompts, sampling, requests, chunk_size):
+    if streamed:
+        each = stream(llm, prompts, sampling, requests, chunk_size, info, keep_going)
+    else:
+        if requests:
+            info["adapter_checks"] = check_adapters(llm, prompts, requests, sampling.cls)
+            times["adapters_checked_at"] = time.time()
+        each = one_call_per_chunk(llm, prompts, sampling, requests, chunk_size, times)
+    for first, part, outputs in each:
         if room:
             check_room(part, outputs, sampling.defaults["max_tokens"], room, first)
-        yield first, [reply_of(o) for o in outputs]
+        yield first, [{"failed": o.why} if isinstance(o, Failed) else reply_of(o) for o in outputs]
 
 
-def one_call_per_chunk(llm, prompts, sampling, requests, chunk_size):
+def one_call_per_chunk(
+    llm, prompts, sampling, requests, chunk_size, times
+):  # pylint: disable=too-many-arguments
     """Each chunk its own llm.generate call: yields (start, its prompts, vLLM's outputs)."""
     starts, step = chunk_starts(len(prompts), chunk_size)
     for first in starts:
@@ -376,6 +501,7 @@ def one_call_per_chunk(llm, prompts, sampling, requests, chunk_size):
         named = [requests.get(p.get("adapter")) for p in part]
         lora = named if any(named) else None
         outputs = llm.generate([vllm_input(p) for p in part], sampling.of(part), lora_request=lora)
+        times.setdefault("first_reply_at", time.time())
         yield first, part, outputs
 
 
@@ -390,42 +516,104 @@ def external_id(request_id):
     return str(request_id).split("-", 1)[0]
 
 
-def stream(llm, prompts, sampling, requests, chunk_size):
-    """Every prompt in one stream of requests on the engine; yields (start, its prompts, vLLM's
-    outputs) for each chunk as soon as it and every chunk before it are whole.
+# pylint: disable-next=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
+def stream(  # pylint: disable=too-many-nested-blocks
+    llm, prompts, sampling, requests, chunk_size, info, keep_going
+):
+    """Every prompt in one stream of requests on the engine, the adapter check's probes first;
+    yields (start, its prompts, vLLM's outputs, a Failed for a prompt of a failed adapter) for
+    each chunk as soon as it and every chunk before it are whole and every adapter is checked.
 
     Chunks are added with llm.enqueue (each prompt with its own sampling settings and LoRA
     request, exactly as a generate call would take them) whenever fewer than ahead() prompts
     are in the engine, and llm.llm_engine.step() runs them, as LLM.generate's own loop does.
+    An adapter that fails the check, with keep_going, has its prompts still in the engine
+    aborted (llm_engine.abort_request, by the internal ids enqueue gave), and its prompts not yet
+    added are left out of their chunk; without keep_going the run stops there.
     """
     starts, step = chunk_starts(len(prompts), chunk_size)
     keep = max(ahead(), 2 * step)
+    times = info.setdefault("times", {})
     engine = llm.llm_engine
+    check = AdapterCheck(prompts, requests, sampling.cls) if requests else None
+    if check is not None:
+        check.enqueue(llm)
     index = {}  # the number enqueue gave each prompt: its index in prompts
-    done = {}  # index: vLLM's output, until its chunk is handed back
-    added = finished = handed = 0  # chunks added, replies in, chunks handed back
+    internal = {}  # that number: the id enqueue gave back, which abort_request takes
+    done = {}  # index: vLLM's output (or a Failed), until its chunk is handed back
+    added = handed = in_engine = 0  # chunks added, chunks handed back, prompts in the engine
+
+    def fail(folder):
+        """Fail every prompt of an adapter that failed the check (keep_going)."""
+        nonlocal in_engine
+        why = check.failed[folder]
+        mine = [rid for rid, n in index.items() if prompts[n].get("adapter") == folder]
+        if mine:
+            engine.abort_request([internal[rid] for rid in mine], internal=True)
+        for rid in mine:
+            done[index.pop(rid)] = Failed(why)
+            internal.pop(rid)
+        in_engine -= len(mine)
+        for n in done:  # replies that finished before the check did: none is handed back yet
+            if prompts[n].get("adapter") == folder:
+                done[n] = Failed(why)
+
     while handed < len(starts):
-        while added < len(starts) and added * step - finished < keep:
+        while added < len(starts) and in_engine < keep:
             first = starts[added]
             part = prompts[first : first + step]
-            named = [requests.get(p.get("adapter")) for p in part]
-            lora = named if any(named) else None
-            ids = llm.enqueue(
-                [vllm_input(p) for p in part], sampling.of(part), lora_request=lora, use_tqdm=False
-            )
-            if len(ids) != len(part):
-                raise RuntimeError(f"vLLM took {len(ids)} of the {len(part)} prompts given")
-            for n, request_id in enumerate(ids):
-                index[external_id(request_id)] = first + n
+            given = []  # the prompts of this chunk that go into the engine: their indices
+            for n, p in enumerate(part, first):
+                bad = check is not None and check.failed.get(p.get("adapter"))
+                if bad:
+                    done[n] = Failed(bad)
+                else:
+                    given.append(n)
+            if given:
+                chosen = [prompts[n] for n in given]
+                named = [requests.get(p.get("adapter")) for p in chosen]
+                lora = named if any(named) else None
+                ids = llm.enqueue(
+                    [vllm_input(p) for p in chosen],
+                    sampling.of(chosen),
+                    lora_request=lora,
+                    use_tqdm=False,
+                )
+                if len(ids) != len(chosen):
+                    raise RuntimeError(f"vLLM took {len(ids)} of the {len(chosen)} prompts given")
+                for n, request_id in zip(given, ids):
+                    index[external_id(request_id)] = n
+                    internal[external_id(request_id)] = request_id
+                in_engine += len(given)
             added += 1
-        if not engine.has_unfinished_requests():
-            raise RuntimeError(
-                f"the engine has no request left, with {len(prompts) - finished} replies missing"
-            )
-        for output in engine.step():
-            if output.finished:
-                done[index.pop(external_id(output.request_id))] = output
-                finished += 1
+        checking = check is not None and not check.done()
+        if index or checking:
+            if not engine.has_unfinished_requests():
+                raise RuntimeError(
+                    f"the engine has no request left, with {len(index)} replies missing"
+                    + (" and the adapter check not finished" if checking else "")
+                )
+            for output in engine.step():
+                if not output.finished:
+                    continue
+                rid = external_id(output.request_id)
+                if check is not None and check.owns(rid):
+                    folder = check.take(rid, output)
+                    if check.done():
+                        info["adapter_checks"] = check.found
+                        times["adapters_checked_at"] = time.time()
+                    if folder in check.failed:
+                        if not keep_going:
+                            raise RuntimeError(check.failed[folder])
+                        fail(folder)
+                elif rid in index:
+                    done[index.pop(rid)] = output
+                    internal.pop(rid)
+                    in_engine -= 1
+                    times.setdefault("first_reply_at", time.time())
+                # anything else is a request aborted after the check failed its adapter
+        if check is not None and not check.done():
+            continue
         while handed < len(starts):
             first = starts[handed]
             last = min(first + step, len(prompts))
@@ -465,7 +653,7 @@ def run(prompts, chunk_size=None, on_chunk=None, **settings):
     """
     llm, sampling, requests, info = start(prompts, **settings)
     replies = []
-    for first, done in chunks(llm, prompts, sampling, requests, chunk_size):
+    for first, done in chunks(llm, prompts, sampling, requests, chunk_size, info=info):
         replies.extend(done)
         if on_chunk is not None:
             on_chunk(first, done, info)
@@ -473,7 +661,7 @@ def run(prompts, chunk_size=None, on_chunk=None, **settings):
 
 
 def read_request(folder):
-    """Read request.json and its pictures: (prompts, settings, chunk_size)."""
+    """Read request.json and its pictures: (prompts, settings, chunk_size, keep_going)."""
     with open(os.path.join(folder, REQUEST), encoding="utf-8") as f:
         request = json.load(f)
     prompts = []
@@ -486,7 +674,7 @@ def read_request(folder):
                 image = opened.copy()
         own = {k: p[k] for k in PROMPT_SAMPLING if p.get(k) is not None}
         prompts.append({"prompt": p["prompt"], "image": image, "adapter": p.get("adapter"), **own})
-    return prompts, request["settings"], request.get("chunk_size")
+    return prompts, request["settings"], request.get("chunk_size"), bool(request.get("keep_going"))
 
 
 def write_whole(path, text):
@@ -501,14 +689,30 @@ def chunk_file(folder, first):
     return os.path.join(folder, CHUNKS, f"{first}.jsonl")
 
 
+def write_chunks(
+    folder, llm, prompts, sampling, requests, read, info, room=None
+):  # pylint: disable=too-many-arguments
+    """Write engine.json, then, for each chunk as it finishes, engine.json again (the adapter
+    checks and the times now in it) and chunks/<start>.jsonl. read is read_request's tuple."""
+    _, _, chunk_size, keep_going = read
+    write_whole(os.path.join(folder, ENGINE), json.dumps(info))
+    for first, done in chunks(
+        llm, prompts, sampling, requests, chunk_size, room, info=info, keep_going=keep_going
+    ):
+        write_whole(os.path.join(folder, ENGINE), json.dumps(info))
+        write_whole(chunk_file(folder, first), "".join(json.dumps(r) + "\n" for r in done))
+
+
 def main(folder):
     """Answer the request in folder: engine.json, then chunks/<start>.jsonl as each finishes."""
-    prompts, settings, chunk_size = read_request(folder)
+    began = time.time()
+    read = read_request(folder)
+    reading = round(time.time() - began, 1)
+    prompts, settings = read[0], read[1]
     os.makedirs(os.path.join(folder, CHUNKS), exist_ok=True)
     llm, sampling, requests, info = start(prompts, **settings)
-    write_whole(os.path.join(folder, ENGINE), json.dumps(info))
-    for first, done in chunks(llm, prompts, sampling, requests, chunk_size):
-        write_whole(chunk_file(folder, first), "".join(json.dumps(r) + "\n" for r in done))
+    info["times"]["reading_prompts_seconds"] = reading
+    write_chunks(folder, llm, prompts, sampling, requests, read, info)
 
 
 def early(folder):
@@ -518,8 +722,6 @@ def early(folder):
     written (request.json is then whole) it answers the request as main does, checking that
     every prompt fit the engine's max_model_len; when STOP is written, it exits.
     """
-    import time  # pylint: disable=import-outside-toplevel
-
     from vllm import LLM  # pylint: disable=import-outside-toplevel
 
     with open(os.path.join(folder, EARLY), encoding="utf-8") as f:
@@ -530,10 +732,12 @@ def early(folder):
         if os.path.exists(os.path.join(folder, STOP)):
             return
         time.sleep(EARLY_POLL)
-    prompts, settings, chunk_size = read_request(folder)
+    began = time.time()
+    read = read_request(folder)
+    reading = round(time.time() - began, 1)
+    prompts, settings = read[0], read[1]
     os.makedirs(os.path.join(folder, CHUNKS), exist_ok=True)
     sampling, requests, info = prepare(
-        llm,
         prompts,
         args,
         settings["max_tokens"],
@@ -542,10 +746,8 @@ def early(folder):
         seed=settings.get("seed", 0),
     )
     info["early"] = True
-    write_whole(os.path.join(folder, ENGINE), json.dumps(info))
-    room = args["max_model_len"]
-    for first, done in chunks(llm, prompts, sampling, requests, chunk_size, room=room):
-        write_whole(chunk_file(folder, first), "".join(json.dumps(r) + "\n" for r in done))
+    info["times"]["reading_prompts_seconds"] = reading
+    write_chunks(folder, llm, prompts, sampling, requests, read, info, room=args["max_model_len"])
 
 
 def noting_why(answer, folder):

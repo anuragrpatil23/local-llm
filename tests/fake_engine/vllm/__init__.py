@@ -16,6 +16,7 @@ internal ids; step() gives back a few finished requests at a time, the later one
 request_id the number alone, so replies finish out of order as they do on a GPU. An enqueue past
 FAKE_VLLM_FAIL_AFTER calls makes the step that reaches its requests fail, as an engine failing
 part way through.
+llm_engine.abort_request(ids, internal=True) drops those requests and logs {"call": "abort"}.
 """
 
 import json
@@ -150,6 +151,13 @@ class _Engine:
 
     def has_unfinished_requests(self):
         return bool(self.pending)
+
+    def abort_request(self, request_ids, internal=False):
+        """Drop requests by the ids enqueue gave (internal=True, as vllm_engine calls it)."""
+        assert internal is True
+        gone = {str(r).split("-", 1)[0] for r in request_ids}
+        _log({"call": "abort", "ids": sorted(gone, key=int)})
+        self.pending = [o for o in self.pending if o is None or o.request_id not in gone]
 
     def step(self):
         if self.pending[0] is None:

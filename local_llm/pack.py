@@ -24,6 +24,13 @@ Adapters may differ: two requests that name copies of the same adapter (the same
 different folders) share one LoRA slot, and its check is reported to each of them under its own
 folder's name.
 
+The adapter check (vllm_engine's module docstring) runs alongside generating: its probes go into
+the engine's stream first and the prompts right behind them, so generating starts as soon as the
+engine has the prompts. A pack asks the engine to keep going when an adapter fails the check
+(keep_going): its prompts are stopped, every request that names it gets FAILED, holding the
+check's message (so the job that handed it in ends with that error, and labbook puts its cells
+back to waiting), and every other request is answered as usual.
+
 The early form, "python -m local_llm.pack --early PLAN --round FILE [--summary FILE]", starts the
 engine before the requests exist, while the jobs build their prompts, from what is known then
 (the model and the adapters the jobs' settings name: Early), and answers the requests once
@@ -32,8 +39,14 @@ jobs build their prompts").
 
 When every chunk of a request is written, DONE is written into its folder. When the engine stops,
 every request of its group still waiting gets FAILED, holding why, and the server goes on with
-the next group; it exits 1 if any group failed. --summary writes, as JSON, what it did: for each
-group its prompts, requests, the seconds until the engine was ready and until the last chunk.
+the next group; it exits 1 if any group failed (a failed adapter fails its own requests, not the
+group). --summary writes, as JSON, what it did: for each group its prompts, requests, the
+adapters that failed the check (failed_adapters), and when things happened, in seconds since the
+server started: engine_ready_seconds (the engine had the prompts; generating begins),
+adapters_checked_seconds, first_reply_seconds (the first whole reply; vLLM gives none back
+sooner), first_chunk_seconds and finished_seconds; and how long reading the prompts in took,
+reading_prompts_seconds (where the engine runs; for an early engine, writing_request_seconds is
+how long this side took to write them for it).
 """
 
 import argparse
@@ -128,7 +141,7 @@ def combined(requests, adapters):
     return prompts, settings, (min(sizes) if sizes else None)
 
 
-class Sender:
+class Sender:  # pylint: disable=too-many-instance-attributes
     """Sends the engine's replies back to the requests they came from, a chunk file at a time."""
 
     def __init__(self, requests, adapters):
@@ -143,6 +156,8 @@ class Sender:
             vllm_engine.chunk_starts(len(r["prompts"]), r.get("chunk_size"))[0] for r in requests
         ]
         self.info = None
+        self.failed = set()  # the requests marked FAILED because an adapter failed its check
+        self.failed_adapters = []  # the adapter folders (as the engine knew them) that failed
 
     def engine_info(self, n, info):
         """The engine's info as request n sees it: adapter checks under its own folders."""
@@ -155,15 +170,45 @@ class Sender:
         return dict(info, adapter_checks=mine)
 
     def take(self, first, rows, info):
-        """Keep a finished chunk's replies, and write every request chunk now whole."""
+        """Keep a finished chunk's replies, and write every request chunk now whole. A request
+        that names an adapter that failed its check, or has a reply {"failed": why}, is marked
+        FAILED instead, and nothing more is written for it."""
         self.info = info
+        self.fail_adapters(info)
         for (n, _), row in zip(self.owner[first:], rows):
+            if "failed" in row:
+                self.fail_request(n, row["failed"])
             self.found[n].append(row)
         for n, request in enumerate(self.requests):
             self.write_ready(n, request)
 
+    def fail_adapters(self, info):
+        """Mark FAILED every request naming an adapter whose check, in info, fell short."""
+        checks = info.get("adapter_checks") or {}
+        for used, check in checks.items():
+            if check["largest_difference"] >= vllm_engine.ADAPTER_MIN_DIFFERENCE:
+                continue
+            if used not in self.failed_adapters:
+                self.failed_adapters.append(used)
+            for n, request in enumerate(self.requests):
+                for p in request["prompts"]:
+                    if p.get("adapter") and self.adapters.get(p["adapter"]) == used:
+                        why = vllm_engine.adapter_failure(
+                            p["adapter"], check["prompts"], check["largest_difference"]
+                        )
+                        self.fail_request(n, why)
+                        break
+
+    def fail_request(self, n, why):
+        """Mark request n FAILED, with why, and write nothing more for it."""
+        if n not in self.failed:
+            self.failed.add(n)
+            mark(self.requests[n]["folder"], generation.FAILED, why)
+
     def write_ready(self, n, request):
         """Write request n's chunk files whose replies are all in; DONE after its last."""
+        if n in self.failed:
+            return
         folder, starts = request["folder"], self.starts[n]
         while self.written[n] < len(starts):
             start = starts[self.written[n]]
@@ -194,7 +239,7 @@ def mark(folder, name, text):
         vllm_engine.write_whole(path, text + "\n")
 
 
-def answer(requests, started, early=None):
+def answer(requests, started, early=None):  # pylint: disable=too-many-locals
     """Answer one group of requests with one engine (the early one, when given: it fits them);
     give what it did, for the summary."""
     adapters = same_adapters(requests)
@@ -205,28 +250,48 @@ def answer(requests, started, early=None):
         "requests": len(requests),
         "prompts": len(prompts),
         "chunk_size": chunk_size,
+        "reading_prompts_seconds": None,
         "engine_ready_seconds": None,
+        "adapters_checked_seconds": None,
+        "first_reply_seconds": None,
+        "first_chunk_seconds": None,
         "finished_seconds": None,
+        "failed_adapters": [],
         "error": None,
         "early": early is not None,
     }
+    seen = {}  # the engine's info as it first reported it
 
-    def ready(_info):
+    def ready(info):
         did["engine_ready_seconds"] = round(time.time() - started)
+        seen.update(info)
+
+    def take(first, rows, info):
+        if did["first_chunk_seconds"] is None:
+            did["first_chunk_seconds"] = round(time.time() - started)
+        sender.take(first, rows, info)
 
     venv = os.environ.get(generation.VENV_ENV, "")
     try:
         if early is not None:
-            early.answer(prompts, settings, chunk_size, sender.take, ready)
+            early.answer(prompts, settings, chunk_size, take, ready)
+            did["writing_request_seconds"] = early.writing_request_seconds
         elif venv and not generation.same_venv(venv):
             # the pictures stay on disk: the venv's engine reads them from their paths
-            generation.run_in_venv(venv, prompts, settings, chunk_size, sender.take, ready)
+            generation.run_in_venv(
+                venv, prompts, settings, chunk_size, take, ready, keep_going=True
+            )
         elif importlib.util.find_spec("vllm") is not None:
+            began = time.time()
             loaded = [dict(p, image=load_image(p["image"])) for p in prompts]
+            reading = round(time.time() - began, 1)
             llm, sampling, lora, info = vllm_engine.start(loaded, **settings)
+            info["times"]["reading_prompts_seconds"] = reading
             ready(info)
-            for first, done in vllm_engine.chunks(llm, loaded, sampling, lora, chunk_size):
-                sender.take(first, done, info)
+            for first, done in vllm_engine.chunks(
+                llm, loaded, sampling, lora, chunk_size, info=info, keep_going=True
+            ):
+                take(first, done, info)
         else:
             raise RuntimeError(
                 f"vLLM isn't installed in this Python; set {generation.VENV_ENV} to the "
@@ -237,6 +302,15 @@ def answer(requests, started, early=None):
         sender.fail(did["error"])
     did["finished_seconds"] = round(time.time() - started)
     sender.fail("the engine ended without answering it")  # only one left undone
+    times = dict(seen.get("times") or {}, **((sender.info or {}).get("times") or {}))
+    did["reading_prompts_seconds"] = times.get("reading_prompts_seconds")
+    for name, at in (
+        ("adapters_checked", "adapters_checked_at"),
+        ("first_reply", "first_reply_at"),
+    ):
+        if times.get(at) is not None:
+            did[f"{name}_seconds"] = round(times[at] - started)
+    did["failed_adapters"] = list(sender.failed_adapters)
     return did
 
 
@@ -258,6 +332,7 @@ class Early:
 
     def __init__(self, plan, work):
         self.args = early_args(plan)
+        self.writing_request_seconds = None
         self.folder = tempfile.mkdtemp(prefix="local-llm-early-", dir=work)
         vllm_engine.write_whole(os.path.join(self.folder, vllm_engine.EARLY), json.dumps(self.args))
         venv = os.environ.get(generation.VENV_ENV, "")
@@ -311,8 +386,11 @@ class Early:
         return None
 
     def answer(self, prompts, settings, chunk_size, take, on_engine):
-        """Give the engine the prompts, and hand each chunk to take as it finishes."""
-        generation.write_request(self.folder, prompts, settings, chunk_size)
+        """Give the engine the prompts, and hand each chunk to take as it finishes; an adapter
+        that fails its check fails only its own prompts (keep_going)."""
+        began = time.time()
+        generation.write_request(self.folder, prompts, settings, chunk_size, keep_going=True)
+        self.writing_request_seconds = round(time.time() - began, 1)
         vllm_engine.write_whole(os.path.join(self.folder, vllm_engine.GO), "")
         generation.follow(
             self.child, self.folder, len(prompts), chunk_size, take, on_engine, "the early vLLM"

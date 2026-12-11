@@ -78,8 +78,8 @@ class Replies(list):
             "version": "0.35.0"}; None when there were no prompts.
         engine_args: the arguments the engine was started with (max_model_len among them).
         adapter_checks: {adapter folder: {"prompts", "largest_difference"}}, what the check
-            that each adapter changed the model found (vllm_engine.check_adapters); {} without
-            adapters.
+            that each adapter changed the model found (vllm_engine.AdapterCheck, run alongside
+            generating, or vllm_engine.check_adapters); {} without adapters.
         start: the index of the first of these replies' prompts: 0 for the whole list, the
             chunk's start for a chunk handed to on_chunk.
     """
@@ -222,11 +222,12 @@ def child_env(venv):
     return env
 
 
-def write_request(folder, prompts, settings, chunk_size=None):
+def write_request(folder, prompts, settings, chunk_size=None, keep_going=False):
     """Write request.json, with each picture as a PNG in images/ (lossless, so the same pixels).
 
     A picture given as a path (a pack's, already on disk as a PNG) is named by that path and not
-    copied. A prompt's own sampling settings (a pack's) are kept with it.
+    copied. A prompt's own sampling settings (a pack's) are kept with it. keep_going (a pack's):
+    an adapter that fails its check fails only its own prompts (vllm_engine.chunks).
     """
     os.makedirs(os.path.join(folder, "images"))
     listed = []
@@ -240,6 +241,8 @@ def write_request(folder, prompts, settings, chunk_size=None):
         own = {k: p[k] for k in vllm_engine.PROMPT_SAMPLING if p.get(k) is not None}
         listed.append({"prompt": p["prompt"], "image": name, "adapter": p["adapter"], **own})
     request = {"prompts": listed, "settings": settings, "chunk_size": chunk_size}
+    if keep_going:
+        request["keep_going"] = True
     with open(os.path.join(folder, vllm_engine.REQUEST), "w", encoding="utf-8") as f:
         json.dump(request, f)
 
@@ -272,16 +275,17 @@ def engine_seen(folder, on_engine):
 
 
 def run_in_venv(
-    venv, prompts, settings, chunk_size, take, on_engine=None
+    venv, prompts, settings, chunk_size, take, on_engine=None, keep_going=False
 ):  # pylint: disable=too-many-arguments
     """Run vllm_engine.py in the generation venv on the prompts, handing each finished chunk
     to take(start, replies, engine info) while it runs; on_engine(info), when given, is called
-    once the engine has started and checked its adapters."""
+    once the engine has started and been given the prompts (generating then begins, the
+    adapters checked alongside it). keep_going: as for write_request."""
     python = os.path.join(venv, "bin", "python")
     if not os.path.exists(python):
         raise RuntimeError(f"{VENV_ENV}={venv} has no bin/python")
     with tempfile.TemporaryDirectory(prefix="local-llm-") as folder:
-        write_request(folder, prompts, settings, chunk_size)
+        write_request(folder, prompts, settings, chunk_size, keep_going)
         with subprocess.Popen([python, vllm_engine.__file__, folder], env=child_env(venv)) as child:
             follow(child, folder, len(prompts), chunk_size, take, on_engine, f"vLLM in {venv}")
 
