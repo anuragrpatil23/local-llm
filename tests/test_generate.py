@@ -91,12 +91,13 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.vllm.CALLS, [])
 
     def test_chunks_are_handed_back_in_order(self):
-        """chunk_size 2 of 5 prompts: added to one engine's stream a chunk at a time, each chunk
-        handed to on_chunk once whole (the fake finishes later replies first), in order, with
-        where it starts and the engine."""
+        """chunk_size 2 of 5 prompts, added to one engine's stream two at a time (batch 2): each
+        chunk handed to on_chunk once whole (the fake finishes later replies first), in order,
+        with where it starts and the engine."""
         seen = []
         prompts = ["a", "b", "c", "d", "e"]
-        replies = generate(prompts, "m", 5, chunk_size=2, on_chunk=seen.append)
+        with mock.patch.dict(os.environ, {"LOCAL_LLM_VLLM_BATCH": "2"}):
+            replies = generate(prompts, "m", 5, chunk_size=2, on_chunk=seen.append)
         calls = self.vllm.CALLS
         self.assertEqual([c["call"] for c in calls], ["init"] + ["enqueue"] * 3)
         self.assertEqual([c["prompts"] for c in calls[1:]], [["a", "b"], ["c", "d"], ["e"]])
@@ -251,8 +252,11 @@ class Stream(unittest.TestCase):
     oldest_first = False
 
     def run_stream(
-        self, prompts, chunk_size, ahead, requests=None, info=None, keep_going=False
+        self, prompts, chunk_size, ahead, requests=None, info=None, keep_going=False, batch=None
     ):  # pylint: disable=too-many-arguments
+        """Run the stream and give what happened, in order; self.began is how many of those
+        had happened when on_began was called. batch (prompts added between two steps) is
+        chunk_size unless given."""
         from local_llm import vllm_engine  # pylint: disable=import-outside-toplevel
 
         events = []
@@ -260,9 +264,20 @@ class Stream(unittest.TestCase):
         llm.oldest_first = self.oldest_first
         sampling = vllm_engine.Sampling(self.Params, max_tokens=5, temperature=0.0)
         requests = {"/lora": "LORA"} if requests is None else requests
-        with mock.patch.dict(os.environ, {vllm_engine.AHEAD_ENV: str(ahead)}):
+        env = {
+            vllm_engine.AHEAD_ENV: str(ahead),
+            vllm_engine.BATCH_ENV: str(batch or chunk_size or len(prompts)),
+        }
+        with mock.patch.dict(os.environ, env):
             for first, replies in vllm_engine.chunks(
-                llm, prompts, sampling, requests, chunk_size, info=info, keep_going=keep_going
+                llm,
+                prompts,
+                sampling,
+                requests,
+                chunk_size,
+                info=info,
+                keep_going=keep_going,
+                on_began=lambda: setattr(self, "began", len(events)),
             ):
                 events.append(("chunk", first, [r.get("text", r.get("failed")) for r in replies]))
         return events
@@ -292,9 +307,10 @@ class Stream(unittest.TestCase):
 
     def test_the_next_chunk_is_in_before_the_last_one_ends(self):
         """With room for the next chunk, it is added before the one before is handed back, so
-        the engine never empties at a chunk's end."""
+        the engine never empties at a chunk's end (batches of 3: more than the fake finishes in
+        a step)."""
         prompts = [{"prompt": c, "image": None} for c in "abcdef"]
-        events = self.run_stream(prompts, chunk_size=2, ahead=4)
+        events = self.run_stream(prompts, chunk_size=2, ahead=4, batch=3)
         order = [e[1] if e[0] == "add" else f"chunk {e[1]}" for e in events]
         self.assertLess(order.index("c"), order.index("chunk 0"))
         self.assertLess(order.index("e"), order.index("chunk 2"))
@@ -315,8 +331,9 @@ class Stream(unittest.TestCase):
         info = {"adapter_checks": None}
         events = self.run_stream(prompts, chunk_size=2, ahead=8, info=info)
         kinds = [e[0] for e in events]
-        # every probe is added before any prompt, and no prompt waits for a probe to finish
-        self.assertEqual(kinds[:8], ["probe"] * 4 + ["add"] * 4)
+        # every probe is added before any prompt, and the first batch before any probe finishes
+        self.assertEqual(kinds[:6], ["probe"] * 4 + ["add"] * 2)
+        self.assertEqual(self.began, 6)
         finished = [(e[1], e[2]) for e in events if e[0] == "finish"]
         last_probe = max(i for i, (_, probe) in enumerate(finished) if probe)
         first_reply = min(i for i, (_, probe) in enumerate(finished) if not probe)
@@ -379,6 +396,87 @@ class Stream(unittest.TestCase):
         for why in (chunks[0][0], chunks[2][0], chunks[4][1]):
             self.assertIn("the adapter /dead did not change the model", why)
 
+    def test_the_first_step_comes_before_the_last_prompt_is_added(self):
+        """Batches of 2: the first batch goes in, the engine steps, and one batch is added
+        between steps until all are in; generating begins (on_began) after the first batch.
+        Chunks and replies are as with every prompt added at once."""
+        prompts = [{"prompt": c, "image": None} for c in "abcdefg"]
+        info = {}
+        events = self.run_stream(prompts, chunk_size=3, ahead=100, requests={}, info=info, batch=2)
+        kinds = [e[0] for e in events]
+        added = [e[1] for e in events if e[0] == "add"]
+        self.assertEqual(added, list("abcdefg"))
+        self.assertEqual(kinds[:2], ["add", "add"])
+        self.assertEqual(self.began, 2)
+        last_added = max(i for i, e in enumerate(events) if e[0] == "add")
+        self.assertLess(kinds.index("finish"), last_added)
+        # never more than one batch between two steps
+        between = 0
+        for kind in kinds:
+            between = between + 1 if kind == "add" else 0 if kind == "finish" else between
+            self.assertLessEqual(between, 2)
+        chunks = [e[1:] for e in events if e[0] == "chunk"]
+        self.assertEqual(chunks, [(0, ["A", "B", "C"]), (3, ["D", "E", "F"]), (6, ["G"])])
+        times = info["times"]
+        self.assertLessEqual(times["generating_began_at"], times["all_added_at"])
+        self.assertIsNotNone(times["adding_prompts_seconds"])
+
+    def test_probes_go_in_before_every_batch(self):
+        """With batches of one, every adapter's probes are still in before the first prompt."""
+        prompts = [
+            {"prompt": "a", "image": None},
+            {"prompt": "b", "image": None, "adapter": "/lora"},
+            {"prompt": "c", "image": None, "adapter": "/two"},
+        ]
+        info = {"adapter_checks": None}
+        events = self.run_stream(
+            prompts,
+            chunk_size=1,
+            ahead=100,
+            requests={"/lora": "LORA", "/two": "LORA"},
+            info=info,
+            batch=1,
+        )
+        kinds = [e[0] for e in events]
+        self.assertEqual(kinds[:5], ["probe"] * 4 + ["add"])
+        self.assertEqual(self.began, 5)
+        self.assertEqual(
+            [e[1:] for e in events if e[0] == "chunk"], [(0, ["A"]), (1, ["B"]), (2, ["C"])]
+        )
+        self.assertEqual(set(info["adapter_checks"]), {"/lora", "/two"})
+
+    def test_a_failed_adapter_aborts_its_added_prompts_and_never_adds_the_rest(self):
+        """Batches of 2, the check failing after the second batch is in: the failed adapter's
+        prompts in the engine are aborted (and no other prompt), its prompts in later batches
+        are never added, and every other prompt, before and after, is answered."""
+        prompts = [
+            {"prompt": "a", "image": None, "adapter": "/dead"},
+            {"prompt": "b", "image": None},
+            {"prompt": "c", "image": None, "adapter": "/dead"},
+            {"prompt": "d", "image": None, "adapter": "/lora"},
+            {"prompt": "e", "image": None},
+            {"prompt": "f", "image": None, "adapter": "/dead"},
+            {"prompt": "g", "image": None, "adapter": "/lora"},
+            {"prompt": "h", "image": None, "adapter": "/dead"},
+        ]
+        self.oldest_first = True
+        events = self.run_stream(
+            prompts,
+            chunk_size=2,
+            ahead=100,
+            requests={"/dead": "DEAD", "/lora": "LORA"},
+            keep_going=True,
+            batch=2,
+        )
+        aborts = [e[1] for e in events if e[0] == "abort"]
+        self.assertEqual(aborts, [["a", "c"]])
+        added = [e[1] for e in events if e[0] == "add"]
+        self.assertEqual(added, ["a", "b", "c", "d", "e", "g"])
+        replies = [r for e in events if e[0] == "chunk" for r in e[2]]
+        self.assertEqual([replies[n] for n in (1, 3, 4, 6)], ["B", "D", "E", "G"])
+        for n in (0, 2, 5, 7):
+            self.assertIn("the adapter /dead did not change the model", replies[n])
+
     def test_a_failed_adapter_stops_the_stream_without_keep_going(self):
         prompts = [
             {"prompt": "a", "image": None, "adapter": "/dead"},
@@ -412,6 +510,26 @@ class Stream(unittest.TestCase):
         self.assertEqual(
             info["adapter_checks"], {"/lora": {"prompts": 1, "largest_difference": 1.0}}
         )
+
+    def test_the_early_engine_reads_pictures_as_it_adds_them(self):
+        """read_request(lazy=True), as the early engine reads: a picture stays a path until
+        vllm_input reads it, as its prompt is added."""
+        from local_llm import vllm_engine  # pylint: disable=import-outside-toplevel
+
+        with tempfile.TemporaryDirectory() as folder:
+            prompts = [
+                {"prompt": "a", "image": Image.new("RGB", (5, 3)), "adapter": None},
+                {"prompt": "b", "image": None, "adapter": None},
+            ]
+            generation.write_request(folder, prompts, {"max_tokens": 5})
+            got = vllm_engine.read_request(folder, lazy=True)[0]
+            self.assertIsInstance(got[0]["image"], str)
+            self.assertEqual(
+                vllm_engine.vllm_input(got[0])["multi_modal_data"]["image"].size, (5, 3)
+            )
+            self.assertEqual(vllm_engine.vllm_input(got[1]), {"prompt": "b"})
+            whole = vllm_engine.read_request(folder)[0]
+            self.assertEqual(whole[0]["image"].size, (5, 3))
 
     def test_stream_off_is_one_generate_call_per_chunk(self):
         from local_llm import vllm_engine  # pylint: disable=import-outside-toplevel
@@ -518,7 +636,8 @@ class InVenv(unittest.TestCase):
 
     def test_chunks_come_back_while_it_runs(self):
         seen = []
-        replies = generate(["a", "b", "c"], "m", 5, chunk_size=2, on_chunk=seen.append)
+        with mock.patch.dict(os.environ, {"LOCAL_LLM_VLLM_BATCH": "2"}):
+            replies = generate(["a", "b", "c"], "m", 5, chunk_size=2, on_chunk=seen.append)
         self.assertEqual(
             [(c.start, [r.text for r in c]) for c in seen], [(0, ["A", "B"]), (2, ["C"])]
         )
@@ -527,9 +646,12 @@ class InVenv(unittest.TestCase):
         self.assertEqual([c["call"] for c in self.calls()], ["init", "enqueue", "enqueue"])
 
     def test_chunks_finished_before_a_failure_are_kept(self):
-        """The engine fails on its second chunk: the first was already handed over."""
+        """The engine fails on its second batch, the second chunk: the first was already handed
+        over."""
         seen = []
-        with mock.patch.dict(os.environ, {"FAKE_VLLM_FAIL_AFTER": "1"}):
+        with mock.patch.dict(
+            os.environ, {"FAKE_VLLM_FAIL_AFTER": "1", "LOCAL_LLM_VLLM_BATCH": "2"}
+        ):
             with self.assertRaises(RuntimeError) as caught:
                 generate(["a", "b", "c"], "m", 5, chunk_size=2, on_chunk=seen.append)
         self.assertEqual([[r.text for r in c] for c in seen], [["A", "B"]])

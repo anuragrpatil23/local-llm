@@ -40,13 +40,20 @@ jobs build their prompts").
 When every chunk of a request is written, DONE is written into its folder. When the engine stops,
 every request of its group still waiting gets FAILED, holding why, and the server goes on with
 the next group; it exits 1 if any group failed (a failed adapter fails its own requests, not the
-group). --summary writes, as JSON, what it did: for each group its prompts, requests, the
-adapters that failed the check (failed_adapters), and when things happened, in seconds since the
-server started: engine_ready_seconds (the engine had the prompts; generating begins),
+group). --summary writes, as JSON, what it did: for each group its prompts, requests, what the
+adapter check found (adapter_checks, {folder: {"prompts", "largest_difference"}}, under the
+folders the engine knew them by), the adapters that failed it (failed_adapters), and when things
+happened, in seconds since the server started: engine_ready_seconds and
+generating_began_seconds (the same: the adapter probes and the first batch of prompts are in,
+and generating begins), all_prompts_added_seconds (the last prompt is in the engine),
 adapters_checked_seconds, first_reply_seconds (the first whole reply; vLLM gives none back
-sooner), first_chunk_seconds and finished_seconds; and how long reading the prompts in took,
-reading_prompts_seconds (where the engine runs; for an early engine, writing_request_seconds is
-how long this side took to write them for it).
+sooner), first_chunk_seconds and finished_seconds; and how long things took:
+reading_prompts_seconds, reading the prompts in where the engine runs (every picture too, except
+for an early engine, which reads each picture as its prompt is added: vllm_engine.early),
+adding_prompts_seconds, adding them all to the engine (those pictures included), and for an
+early engine writing_request_seconds, how long this side took to write them for it. Without an
+early engine the pictures are all read before the engine starts, since its max_model_len is
+worked out from every prompt's length, picture included (vllm_engine.engine_args).
 """
 
 import argparse
@@ -251,11 +258,15 @@ def answer(requests, started, early=None):  # pylint: disable=too-many-locals
         "prompts": len(prompts),
         "chunk_size": chunk_size,
         "reading_prompts_seconds": None,
+        "adding_prompts_seconds": None,
         "engine_ready_seconds": None,
+        "generating_began_seconds": None,
+        "all_prompts_added_seconds": None,
         "adapters_checked_seconds": None,
         "first_reply_seconds": None,
         "first_chunk_seconds": None,
         "finished_seconds": None,
+        "adapter_checks": None,
         "failed_adapters": [],
         "error": None,
         "early": early is not None,
@@ -287,9 +298,15 @@ def answer(requests, started, early=None):  # pylint: disable=too-many-locals
             reading = round(time.time() - began, 1)
             llm, sampling, lora, info = vllm_engine.start(loaded, **settings)
             info["times"]["reading_prompts_seconds"] = reading
-            ready(info)
             for first, done in vllm_engine.chunks(
-                llm, loaded, sampling, lora, chunk_size, info=info, keep_going=True
+                llm,
+                loaded,
+                sampling,
+                lora,
+                chunk_size,
+                info=info,
+                keep_going=True,
+                on_began=lambda: ready(info),
             ):
                 take(first, done, info)
         else:
@@ -302,14 +319,24 @@ def answer(requests, started, early=None):  # pylint: disable=too-many-locals
         sender.fail(did["error"])
     did["finished_seconds"] = round(time.time() - started)
     sender.fail("the engine ended without answering it")  # only one left undone
-    times = dict(seen.get("times") or {}, **((sender.info or {}).get("times") or {}))
-    did["reading_prompts_seconds"] = times.get("reading_prompts_seconds")
+    last = sender.info or {}  # the engine's info as of its last chunk
+    times = dict(seen.get("times") or {}, **(last.get("times") or {}))
+    for name in ("reading_prompts_seconds", "adding_prompts_seconds"):
+        did[name] = times.get(name)
     for name, at in (
+        ("generating_began", "generating_began_at"),
+        ("all_prompts_added", "all_added_at"),
         ("adapters_checked", "adapters_checked_at"),
         ("first_reply", "first_reply_at"),
     ):
         if times.get(at) is not None:
             did[f"{name}_seconds"] = round(times[at] - started)
+    if did["generating_began_seconds"] is not None:  # the engine's own clock, not a poll's
+        did["engine_ready_seconds"] = did["generating_began_seconds"]
+    # the check as the engine reported it, under the folders it knew them by; until 2026-12-11
+    # it reached each request's engine.json but never this summary (pack-7935b9)
+    checks = last.get("adapter_checks")
+    did["adapter_checks"] = checks if checks is not None else seen.get("adapter_checks")
     did["failed_adapters"] = list(sender.failed_adapters)
     return did
 

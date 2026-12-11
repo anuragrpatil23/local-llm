@@ -119,11 +119,12 @@ class Pack(InVenv):
         first = Job(["a", "b", "c"], max_tokens=5, chunk_size=2, stop_token_ids=[99])
         second = Job(["d e", "f"], max_tokens=40, chunk_size=1)
         folders = self.handed_in([first, second])
-        answered, summary = self.serve(folders)
+        with mock.patch.dict(os.environ, {"LOCAL_LLM_VLLM_BATCH": "1"}):
+            answered, summary = self.serve(folders)
         self.finish([first, second])
         self.assertTrue(answered)
         calls = self.calls()
-        # the engine's chunks are the smallest any job asked for: one prompt
+        # the engine's chunks are the smallest any job asked for: one prompt (added one a time)
         self.assertEqual([c["call"] for c in calls], ["init"] + ["enqueue"] * 5)
         self.assertEqual(calls[0]["kwargs"]["max_model_len"], 2 + 40)
         self.assertEqual([p for c in calls[1:] for p in c["prompts"]], ["a", "b", "c", "d e", "f"])
@@ -151,12 +152,14 @@ class Pack(InVenv):
         self.assertEqual([r.text for r in job.replies], ["A +image 6x3", "B"])
 
     def test_a_stopped_engine_keeps_the_jobs_that_finished(self):
-        """The engine stops on its second chunk: the first job's replies were all in the first
-        chunk, so it is whole; the second job gets an error naming the stop."""
+        """The engine stops on its second batch, the second chunk: the first job's replies were
+        all in the first chunk, so it is whole; the second job gets an error naming the stop."""
         first = Job(["a", "b"], chunk_size=2)
         second = Job(["c", "d"], chunk_size=2)
         folders = self.handed_in([first, second])
-        with mock.patch.dict(os.environ, {"FAKE_VLLM_FAIL_AFTER": "1"}):
+        with mock.patch.dict(
+            os.environ, {"FAKE_VLLM_FAIL_AFTER": "1", "LOCAL_LLM_VLLM_BATCH": "2"}
+        ):
             answered, summary = self.serve(folders)
         self.finish([first, second])
         self.assertFalse(answered)
@@ -302,16 +305,28 @@ class EarlyStart(InVenv):
         group = summary["groups"][0]
         self.assertIsNone(group["error"])
         self.assertEqual(group["failed_adapters"], [dead])
+        # what the check found reaches the summary too, not only each request's engine.json
+        self.assertEqual(
+            group["adapter_checks"],
+            {
+                good: {"prompts": 1, "largest_difference": 1.0},
+                dead: {"prompts": 2, "largest_difference": 0.0},
+            },
+        )
         for name in (
             "reading_prompts_seconds",
+            "adding_prompts_seconds",
             "writing_request_seconds",
             "engine_ready_seconds",
+            "generating_began_seconds",
+            "all_prompts_added_seconds",
             "adapters_checked_seconds",
             "first_reply_seconds",
             "first_chunk_seconds",
         ):
             self.assertIsNotNone(group[name], name)
         self.assertLessEqual(group["engine_ready_seconds"], group["first_chunk_seconds"])
+        self.assertEqual(group["engine_ready_seconds"], group["generating_began_seconds"])
 
     def test_requests_it_does_not_fit_get_an_engine_of_their_own(self):
         """Another model than the plan's: the early engine is stopped, and the requests are

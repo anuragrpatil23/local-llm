@@ -279,7 +279,7 @@ def run_in_venv(
 ):  # pylint: disable=too-many-arguments
     """Run vllm_engine.py in the generation venv on the prompts, handing each finished chunk
     to take(start, replies, engine info) while it runs; on_engine(info), when given, is called
-    once the engine has started and been given the prompts (generating then begins, the
+    once generating begins (the probes and the first batch of prompts are in; the
     adapters checked alongside it). keep_going: as for write_request."""
     python = os.path.join(venv, "bin", "python")
     if not os.path.exists(python):
