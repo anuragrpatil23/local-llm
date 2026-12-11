@@ -1,0 +1,21 @@
+[project]
+name = "local-llm"
+version = "0.1.0"
+description = "Local language models: the Mac's MLX server, and batch generation with vLLM on Minerva"
+requires-python = ">=3.10"
+# No dependencies on purpose: the package installs into any project's venv with --no-deps, and
+# vLLM itself lives in the generation venv (docs/minerva.md).
+dependencies = []
+
+[tool.setuptools]
+packages = ["local_llm"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.black]
+line-length = 100
+
+[tool.pylint.format]
+max-line-length = 100

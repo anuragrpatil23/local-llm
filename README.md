@@ -2,6 +2,8 @@
 
 Local models (MLX) on this Mac, plus evals for Thinking Space's background tasks (summaries, digests).
 
+On Minerva, local-llm is also a Python package, `local_llm`, that research jobs call to generate many replies at once with vLLM. That side is described in [docs/minerva.md](docs/minerva.md); it doesn't touch the Mac server.
+
 ## Always-on Qwen server
 
 `mlx-community/Qwen3.8-27B-4bit` is served at `http://127.0.0.1:1234/v1` (OpenAI-compatible) whenever the Mac is on AC power. One model at a time, by design: the consumers are Thinking Space background jobs.
