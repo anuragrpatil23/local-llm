@@ -2,7 +2,11 @@
 
 Each reply is the prompt in capitals (with " +image WxH" when it had a picture); the even
 prompts end on stop token 99 (left out of token_ids, to check it is put back), the odd ones
-reach the length limit. FAKE_VLLM_LOG, when set, is a file each call is appended to as JSON.
+reach the length limit. FAKE_VLLM_FAIL_AFTER=n makes every generate call after the n-th fail.
+A prompt asked with an adapter gets " +lora <name>" added. With logprobs
+(the adapter check), the first token's log-probabilities are -1, -2, -3 ..., moved by an
+adapter by the number in its folder's fake-effect.txt (1.0 when there is none). FAKE_VLLM_LOG,
+when set, is a file each call is appended to as JSON.
 """
 
 import json
@@ -25,11 +29,28 @@ class SamplingParams:  # pylint: disable=too-few-public-methods
 
 
 class _Done:  # pylint: disable=too-few-public-methods
-    def __init__(self, text, token_ids, finish_reason, stop_reason):
+    def __init__(self, text, token_ids, finish_reason, stop_reason, logprobs=None):
         self.text = text
         self.token_ids = token_ids
         self.finish_reason = finish_reason
         self.stop_reason = stop_reason
+        self.logprobs = logprobs
+
+
+class _Logprob:  # pylint: disable=too-few-public-methods
+    def __init__(self, logprob):
+        self.logprob = logprob
+
+
+def _effect(lora):
+    """How far an adapter moves the log-probabilities: its fake-effect.txt, else 1.0."""
+    if lora is None:
+        return 0.0
+    path = os.path.join(lora.lora_path, "fake-effect.txt")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return float(f.read())
+    return 1.0
 
 
 class _Output:  # pylint: disable=too-few-public-methods
@@ -40,8 +61,14 @@ class _Output:  # pylint: disable=too-few-public-methods
 class LLM:
     def __init__(self, **kwargs):
         _log({"call": "init", "kwargs": kwargs})
+        self.calls = 0
 
-    def generate(self, inputs, params):
+    def generate(self, inputs, params, lora_request=None, use_tqdm=True):  # pylint: disable=W0613
+        self.calls += 1
+        limit = int(os.environ.get("FAKE_VLLM_FAIL_AFTER") or 0)
+        if limit and self.calls > limit:
+            raise RuntimeError("the fake engine stops here")
+        loras = lora_request if isinstance(lora_request, list) else [lora_request] * len(inputs)
         sizes = [
             list(i["multi_modal_data"]["image"].size) if "multi_modal_data" in i else None
             for i in inputs
@@ -52,14 +79,22 @@ class LLM:
                 "prompts": [i["prompt"] for i in inputs],
                 "images": sizes,
                 "params": params.kwargs,
+                "loras": [l.lora_name if l else None for l in loras],
                 "env": {
                     k: os.environ.get(k) for k in ("PYTHONPATH", "LD_LIBRARY_PATH", "VIRTUAL_ENV")
                 },
             }
         )
         out = []
-        for n, (given, size) in enumerate(zip(inputs, sizes)):
+        for n, (given, size, lora) in enumerate(zip(inputs, sizes, loras)):
+            if params.kwargs.get("logprobs"):
+                moved = _effect(lora)
+                ranked = {t: _Logprob(-(t + 1) - moved * (t % 2)) for t in range(5)}
+                out.append(_Output(_Done("", [0], "length", None, [ranked])))
+                continue
             text = given["prompt"].upper() + (f" +image {size[0]}x{size[1]}" if size else "")
+            if lora:
+                text += f" +lora {lora.lora_name}"
             if n % 2 == 0:
                 out.append(_Output(_Done(text, [n, n + 1], "stop", 99)))
             else:

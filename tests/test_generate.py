@@ -90,6 +90,82 @@ class InProcess(unittest.TestCase):
         self.assertEqual(generate([], "m", 5), [])
         self.assertEqual(self.vllm.CALLS, [])
 
+    def test_chunks_are_handed_back_in_order(self):
+        """chunk_size 2 of 5 prompts: three generate calls on one engine, each chunk handed to
+        on_chunk as it finishes, with where it starts and the engine."""
+        seen = []
+        prompts = ["a", "b", "c", "d", "e"]
+        replies = generate(prompts, "m", 5, chunk_size=2, on_chunk=seen.append)
+        calls = self.vllm.CALLS
+        self.assertEqual([c["call"] for c in calls], ["init"] + ["generate"] * 3)
+        self.assertEqual([c["prompts"] for c in calls[1:]], [["a", "b"], ["c", "d"], ["e"]])
+        self.assertEqual([chunk.start for chunk in seen], [0, 2, 4])
+        self.assertEqual(
+            [[r.text for r in chunk] for chunk in seen], [["A", "B"], ["C", "D"], ["E"]]
+        )
+        self.assertEqual(seen[0].engine, {"name": "vllm", "version": "0.0.fake"})
+        self.assertEqual([r.text for r in replies], ["A", "B", "C", "D", "E"])
+        self.assertEqual(calls[0]["kwargs"]["max_model_len"], 1 + 5)
+
+    def test_without_chunk_size_one_call(self):
+        seen = []
+        generate(["a", "b", "c"], "m", 5, on_chunk=seen.append)
+        self.assertEqual([c["call"] for c in self.vllm.CALLS], ["init", "generate"])
+        self.assertEqual([len(chunk) for chunk in seen], [3])
+
+    def test_adapters_per_prompt(self):
+        """Two adapters and none, mixed: LoRA on with room for both at a rank vLLM allows, each
+        adapter checked first, then each prompt asked with its own."""
+        with tempfile.TemporaryDirectory() as tmp:
+            one, two = make_adapter(tmp, "one", 100), make_adapter(tmp, "two", 16)
+            prompts = [
+                {"prompt": "a", "adapter": one},
+                "b",
+                {"prompt": "c", "adapter": two},
+                {"prompt": "d", "adapter": one},
+            ]
+            replies = generate(prompts, "m", 5)
+        args = self.vllm.CALLS[0]["kwargs"]
+        self.assertEqual(
+            (args["enable_lora"], args["max_loras"], args["max_lora_rank"]), (True, 2, 128)
+        )
+        generates = [c for c in self.vllm.CALLS if c["call"] == "generate"]
+        # the check: base and adapter on the adapter's first two prompts, for each adapter
+        self.assertEqual(
+            [(c["prompts"], c["loras"]) for c in generates[:4]],
+            [
+                (["a", "d"], [None, None]),
+                (["a", "d"], ["adapter-1", "adapter-1"]),
+                (["c"], [None]),
+                (["c"], ["adapter-2"]),
+            ],
+        )
+        self.assertEqual(generates[4]["loras"], ["adapter-1", None, "adapter-2", "adapter-1"])
+        self.assertEqual(replies[0].text, "A +lora adapter-1")
+        self.assertEqual(replies[1].text, "B")
+        self.assertEqual(replies.adapter_checks[one], {"prompts": 2, "largest_difference": 1.0})
+
+    def test_an_adapter_that_changes_nothing_stops_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = make_adapter(tmp, "dead", 8, effect=0.0)
+            with self.assertRaises(RuntimeError) as caught:
+                generate([{"prompt": "a", "adapter": dead}, "b"], "m", 5)
+        self.assertIn("did not change the model", str(caught.exception))
+        generates = [c for c in self.vllm.CALLS if c["call"] == "generate"]
+        self.assertEqual(len(generates), 2)  # the check alone; no reply was made
+
+
+def make_adapter(folder, name, rank, effect=None):
+    """A folder with an adapter_config.json of this rank (and fake-effect.txt for the fake)."""
+    path = os.path.join(folder, name)
+    os.makedirs(path)
+    with open(os.path.join(path, "adapter_config.json"), "w", encoding="utf-8") as f:
+        json.dump({"r": rank, "lora_alpha": rank}, f)
+    if effect is not None:
+        with open(os.path.join(path, "fake-effect.txt"), "w", encoding="utf-8") as f:
+            f.write(str(effect))
+    return path
+
 
 class Refusals(unittest.TestCase):
     def test_unknown_backend(self):
@@ -99,6 +175,11 @@ class Refusals(unittest.TestCase):
     def test_bad_prompt(self):
         with self.assertRaises(ValueError):
             generate([{"text": "x"}], "m", 5)
+
+    def test_adapter_without_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                generate([{"prompt": "x", "adapter": tmp}], "m", 5)
 
     def test_no_vllm_and_no_venv(self):
         with (
@@ -140,8 +221,11 @@ class InVenv(unittest.TestCase):
             },
         )
         self.env.start()
+        self.poll = mock.patch.object(generation, "POLL_SECONDS", 0.05)
+        self.poll.start()
 
     def tearDown(self):
+        self.poll.stop()
         self.env.stop()
         self.tmp.cleanup()
 
@@ -167,6 +251,32 @@ class InVenv(unittest.TestCase):
         env = self.calls()[1]["env"]
         self.assertEqual(env["LD_LIBRARY_PATH"], "/opt/python-3.12/lib" + os.pathsep + "/before")
         self.assertEqual(env["VIRTUAL_ENV"], self.venv)
+
+    def test_chunks_come_back_while_it_runs(self):
+        seen = []
+        replies = generate(["a", "b", "c"], "m", 5, chunk_size=2, on_chunk=seen.append)
+        self.assertEqual(
+            [(c.start, [r.text for r in c]) for c in seen], [(0, ["A", "B"]), (2, ["C"])]
+        )
+        self.assertEqual(seen[1].engine, {"name": "vllm", "version": "0.0.fake"})
+        self.assertEqual(len(replies), 3)
+        self.assertEqual([c["call"] for c in self.calls()], ["init", "generate", "generate"])
+
+    def test_chunks_finished_before_a_failure_are_kept(self):
+        """The engine fails on its second chunk: the first was already handed over."""
+        seen = []
+        with mock.patch.dict(os.environ, {"FAKE_VLLM_FAIL_AFTER": "1"}):
+            with self.assertRaises(RuntimeError) as caught:
+                generate(["a", "b", "c"], "m", 5, chunk_size=2, on_chunk=seen.append)
+        self.assertEqual([[r.text for r in c] for c in seen], [["A", "B"]])
+        self.assertIn("after 1 of 2 chunks", str(caught.exception))
+
+    def test_adapter_goes_through_the_request(self):
+        adapter = make_adapter(self.tmp.name, "one", 64)
+        replies = generate([{"prompt": "a", "adapter": adapter}], "m", 5)
+        self.assertEqual(replies[0].text, "A +lora adapter-1")
+        self.assertEqual(replies.engine_args["max_lora_rank"], 64)
+        self.assertEqual(replies.adapter_checks[adapter]["prompts"], 1)
 
     def test_a_failed_engine_raises(self):
         with mock.patch.dict(os.environ, {"LOCAL_LLM_VLLM_ARGS": "[1]"}):

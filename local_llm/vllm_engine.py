@@ -1,8 +1,23 @@
-"""Generation with vLLM's offline API: one engine, and one generate call for every prompt.
+"""Generation with vLLM's offline API: one engine, loaded once, for every prompt.
 
-vLLM schedules the whole prompt list itself (continuous batching): a reply that ends frees its
+vLLM schedules a whole prompt list itself (continuous batching): a reply that ends frees its
 place at once for the next prompt, so a long reply never holds up a batch of short ones. That is
-why the caller hands over every prompt at once and nothing here splits them into batches.
+why the caller hands over every prompt at once and nothing here splits them into small batches.
+
+The one exception is chunks. vLLM gives a generate call's replies back only when the whole call
+is done, so a job that hits its time limit would lose every reply. With chunk_size, the prompts
+go to the engine in chunks of that many (a few hundred), each one llm.generate call on the same
+engine, and each chunk's replies are handed back as soon as it finishes, so the caller can write
+them down. A chunk is large enough that the GPU stays busy within it; only its last few long
+replies run with the GPU part empty.
+
+A prompt may name a LoRA adapter (a folder vLLM can load: adapter_config.json and
+adapter_model.safetensors, its weights named as vLLM's model names its layers). The engine is
+then started with LoRA on, room for every adapter the prompts name at once, and the rank of the
+largest. Before any reply is made, each adapter is checked: on a few of its own prompts, the
+log-probabilities of the first token with the adapter must differ from the base model's by at
+least ADAPTER_MIN_DIFFERENCE somewhere. A LoRA whose weights found no layer, or a fresh one that
+was never trained, leaves them the same, and the run stops instead of running untrained.
 
 This file runs in one of two ways:
 
@@ -11,9 +26,11 @@ This file runs in one of two ways:
 
       <venv>/bin/python vllm_engine.py <request folder>
 
-  It reads request.json (and the pictures in images/), and writes replies.jsonl, one line per
-  prompt in order, and engine.json. As a script it runs without the rest of local_llm, so it
-  imports only the standard library, vLLM, and what vLLM itself installs (transformers, PIL).
+  It reads request.json (and the pictures in images/), writes engine.json once the engine is
+  started and the adapters checked, then chunks/<start>.jsonl for each chunk as it finishes,
+  one line per prompt in order (each file written under another name and then renamed, so a
+  file that is there is whole). As a script it runs without the rest of local_llm, so it imports
+  only the standard library, vLLM, and what vLLM itself installs (transformers, PIL).
 """
 
 import json
@@ -21,11 +38,20 @@ import os
 import sys
 
 REQUEST = "request.json"
-REPLIES = "replies.jsonl"
 ENGINE = "engine.json"
+CHUNKS = "chunks"
 # extra keyword arguments for vllm.LLM, as a JSON object (a trial can tune the engine with no
 # code change, e.g. {"max_cudagraph_capture_size": 256}); arguments given in code win over these
 EXTRA_ARGS_ENV = "LOCAL_LLM_VLLM_ARGS"
+# the ranks vLLM 0.35's max_lora_rank may take (vllm/config/lora.py, MaxLoRARanks)
+LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
+# the adapter check: how many of an adapter's prompts it looks at, how many of the first token's
+# most likely tokens it compares, and the least difference in log-probability (nats) that counts
+# as the adapter having changed the model. A trained adapter moves some of them by far more; an
+# adapter that changed nothing leaves them equal.
+ADAPTER_CHECK_PROMPTS = 2
+ADAPTER_CHECK_TOP = 20
+ADAPTER_MIN_DIFFERENCE = 0.05
 
 
 def engine():
@@ -73,13 +99,34 @@ def extra_args():
     return found
 
 
+def adapters_of(prompts):
+    """The adapter folders the prompts name, each once, in the order they first come."""
+    return list(dict.fromkeys(p["adapter"] for p in prompts if p.get("adapter")))
+
+
+def adapter_rank(folder):
+    """An adapter's largest rank, from its adapter_config.json (r, and any rank_pattern)."""
+    with open(os.path.join(folder, "adapter_config.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    return max([int(config["r"])] + [int(r) for r in (config.get("rank_pattern") or {}).values()])
+
+
+def lora_rank_for(rank):
+    """The smallest rank vLLM allows for max_lora_rank that holds an adapter of this rank."""
+    for allowed in LORA_RANKS:
+        if allowed >= rank:
+            return allowed
+    raise ValueError(f"an adapter of rank {rank} is larger than vLLM allows ({LORA_RANKS[-1]})")
+
+
 def engine_args(
     prompts, model, max_tokens, *, revision=None, seed=0, given=None
 ):  # pylint: disable=too-many-arguments
     """The keyword arguments for vllm.LLM.
 
     max_model_len is the longest prompt plus max_tokens: room for every reply to reach its limit,
-    and no more, so the rest of the GPU's memory goes to holding many replies at once.
+    and no more, so the rest of the GPU's memory goes to holding many replies at once. With
+    adapters, LoRA is on, with room for all of them in one batch, at the rank of the largest.
     """
     has_images = any(p["image"] is not None for p in prompts)
     args = {
@@ -92,6 +139,11 @@ def engine_args(
     }
     if revision:
         args["revision"] = revision
+    adapters = adapters_of(prompts)
+    if adapters:
+        args["enable_lora"] = True
+        args["max_loras"] = len(adapters)
+        args["max_lora_rank"] = lora_rank_for(max(adapter_rank(a) for a in adapters))
     args.update(extra_args())
     args.update(given or {})
     return args
@@ -124,7 +176,62 @@ def reply_of(output):
     }
 
 
-def run(
+def lora_requests(adapters):
+    """{folder: vllm.LoRARequest}, numbered from 1 in the order given."""
+    if not adapters:
+        return {}
+    from vllm.lora.request import LoRARequest  # pylint: disable=import-outside-toplevel
+
+    return {folder: LoRARequest(f"adapter-{n}", n, folder) for n, folder in enumerate(adapters, 1)}
+
+
+def first_token_difference(base, tuned):
+    """The largest difference in log-probability between two replies' first-token choices,
+    over the tokens both list; infinity when they list none in common."""
+    before = {t: lp.logprob for t, lp in base.outputs[0].logprobs[0].items()}
+    after = {t: lp.logprob for t, lp in tuned.outputs[0].logprobs[0].items()}
+    shared = set(before) & set(after)
+    if not shared:
+        return float("inf")
+    return max(abs(before[t] - after[t]) for t in shared)
+
+
+def check_adapters(llm, prompts, requests, sampling_params):
+    """Check that every adapter changes the model; stop if any doesn't (see the module's
+    docstring).
+
+    Args:
+        llm: the started engine.
+        prompts: the prompts, each with "adapter" (a folder or None).
+        requests: {folder: LoRARequest}.
+        sampling_params: vllm.SamplingParams.
+
+    Returns:
+        {folder: {"prompts": how many were compared, "largest_difference": nats}}.
+
+    Raises:
+        RuntimeError: for an adapter that left the first token's log-probabilities as they are.
+    """
+    params = sampling_params(temperature=0.0, max_tokens=1, logprobs=ADAPTER_CHECK_TOP)
+    found = {}
+    for folder, request in requests.items():
+        probes = [vllm_input(p) for p in prompts if p.get("adapter") == folder]
+        probes = probes[:ADAPTER_CHECK_PROMPTS]
+        base = llm.generate(probes, params, use_tqdm=False)
+        tuned = llm.generate(probes, params, lora_request=request, use_tqdm=False)
+        largest = max(first_token_difference(b, t) for b, t in zip(base, tuned))
+        found[folder] = {"prompts": len(probes), "largest_difference": round(largest, 6)}
+        if largest < ADAPTER_MIN_DIFFERENCE:
+            raise RuntimeError(
+                f"the adapter {folder} did not change the model: on {len(probes)} of its "
+                f"prompts the first token's log-probabilities moved by {largest:.6f} at most "
+                f"(at least {ADAPTER_MIN_DIFFERENCE} expected). Its weights may not have found "
+                "their layers; nothing was generated"
+            )
+    return found
+
+
+def start(
     prompts,
     model,
     max_tokens,
@@ -134,11 +241,11 @@ def run(
     stop_token_ids=None,
     seed=0,
     engine_args_given=None,
-):  # pylint: disable=too-many-arguments
-    """Generate a reply to every prompt with one engine and one generate call.
+):  # pylint: disable=too-many-arguments,too-many-locals
+    """Start the engine and check the adapters.
 
     Args:
-        prompts: dicts with "prompt" and "image" (see prompt_lengths).
+        prompts: dicts with "prompt", "image" and "adapter" (a folder or None).
         model: the model's folder or Hugging Face name.
         max_tokens: the most tokens any reply may have.
         temperature: 0 is greedy.
@@ -148,8 +255,8 @@ def run(
         engine_args_given: more keyword arguments for vllm.LLM.
 
     Returns:
-        (replies, engine, args): the replies as reply_of gives them, in the prompts' order; the
-        engine's name and version; and the arguments vllm.LLM was given.
+        (llm, params, requests, info): the engine, the sampling settings, {folder: LoRARequest},
+        and {"engine", "args", "adapter_checks"} for run.json.
     """
     # pylint: disable-next=import-outside-toplevel
     from vllm import LLM, SamplingParams
@@ -164,12 +271,60 @@ def run(
         stop_token_ids=list(stop_token_ids) if stop_token_ids else None,
         seed=seed,
     )
-    outputs = llm.generate([vllm_input(p) for p in prompts], params)
-    return [reply_of(o) for o in outputs], engine(), args
+    requests = lora_requests(adapters_of(prompts))
+    checks = check_adapters(llm, prompts, requests, SamplingParams) if requests else {}
+    info = {"engine": engine(), "args": args, "adapter_checks": checks}
+    return llm, params, requests, info
+
+
+def chunk_starts(count, chunk_size):
+    """(where each chunk starts, its size): one chunk of everything for chunk_size None or 0."""
+    step = int(chunk_size) if chunk_size else max(count, 1)
+    if step < 1:
+        raise ValueError(f"chunk_size must be positive, not {chunk_size}")
+    return list(range(0, count, step)), step
+
+
+def chunks(llm, prompts, params, requests, chunk_size=None):
+    """Generate the replies a chunk at a time, one generate call per chunk on the same engine.
+
+    Yields:
+        (start, replies): the index of the chunk's first prompt, and its replies in order.
+    """
+    starts, step = chunk_starts(len(prompts), chunk_size)
+    for first in starts:
+        part = prompts[first : first + step]
+        named = [requests.get(p.get("adapter")) for p in part]
+        lora = named if any(named) else None
+        outputs = llm.generate([vllm_input(p) for p in part], params, lora_request=lora)
+        yield first, [reply_of(o) for o in outputs]
+
+
+def run(prompts, chunk_size=None, on_chunk=None, **settings):
+    """Generate a reply to every prompt with one engine, a chunk at a time.
+
+    Args:
+        prompts: dicts with "prompt", "image" and "adapter" (see start).
+        chunk_size: prompts per generate call, or None for one call with every prompt.
+        on_chunk: called as on_chunk(start, replies, info) when each chunk finishes, or None.
+        settings: start's other arguments (model, max_tokens, temperature, revision,
+            stop_token_ids, seed, engine_args_given).
+
+    Returns:
+        (replies, info): every reply as reply_of gives it, in the prompts' order, and start's
+        info.
+    """
+    llm, params, requests, info = start(prompts, **settings)
+    replies = []
+    for first, done in chunks(llm, prompts, params, requests, chunk_size):
+        replies.extend(done)
+        if on_chunk is not None:
+            on_chunk(first, done, info)
+    return replies, info
 
 
 def read_request(folder):
-    """Read request.json and its pictures: (prompts, settings)."""
+    """Read request.json and its pictures: (prompts, settings, chunk_size)."""
     with open(os.path.join(folder, REQUEST), encoding="utf-8") as f:
         request = json.load(f)
     prompts = []
@@ -180,19 +335,30 @@ def read_request(folder):
 
             with Image.open(os.path.join(folder, p["image"])) as opened:
                 image = opened.copy()
-        prompts.append({"prompt": p["prompt"], "image": image})
-    return prompts, request["settings"]
+        prompts.append({"prompt": p["prompt"], "image": image, "adapter": p.get("adapter")})
+    return prompts, request["settings"], request.get("chunk_size")
+
+
+def write_whole(path, text):
+    """Write a file under another name and rename it, so a reader never sees half of it."""
+    with open(path + ".part", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".part", path)
+
+
+def chunk_file(folder, first):
+    """Where the chunk starting at prompt first is written."""
+    return os.path.join(folder, CHUNKS, f"{first}.jsonl")
 
 
 def main(folder):
-    """Answer the request in folder: write replies.jsonl and engine.json beside it."""
-    prompts, settings = read_request(folder)
-    replies, used, args = run(prompts, **settings)
-    with open(os.path.join(folder, REPLIES), "w", encoding="utf-8") as f:
-        for reply in replies:
-            f.write(json.dumps(reply) + "\n")
-    with open(os.path.join(folder, ENGINE), "w", encoding="utf-8") as f:
-        json.dump({"engine": used, "args": args}, f)
+    """Answer the request in folder: engine.json, then chunks/<start>.jsonl as each finishes."""
+    prompts, settings, chunk_size = read_request(folder)
+    os.makedirs(os.path.join(folder, CHUNKS), exist_ok=True)
+    llm, params, requests, info = start(prompts, **settings)
+    write_whole(os.path.join(folder, ENGINE), json.dumps(info))
+    for first, done in chunks(llm, prompts, params, requests, chunk_size):
+        write_whole(chunk_file(folder, first), "".join(json.dumps(r) + "\n" for r in done))
 
 
 if __name__ == "__main__":

@@ -20,15 +20,33 @@ The package has no dependencies, so it installs into any venv with `--no-deps`. 
     replies[i].text, replies[i].token_ids, replies[i].finish_reason   # in the prompts' order
     replies.engine                                                    # {"name": "vllm", "version": "0.35.0"}
 
-Each prompt is its text with the chat template already applied, or `{"prompt": text, "image": PIL image}` for a prompt with one picture. `generate()` starts one engine (`vllm.LLM`) and makes one `llm.generate()` call with every prompt. Don't split the prompts into batches yourself: that brings back the waiting vLLM removes. `max_model_len` is set to the longest prompt plus `max_tokens`, counted with the model's own tokenizer (and processor, for pictures). `token_ids` end with the token that stopped the reply when one did, as transformers keeps it. `replies.engine` goes into the job's run.json (labbook's `run.engine(replies.engine)`).
+Each prompt is its text with the chat template already applied, or a dict `{"prompt": text, "image": PIL image, "adapter": folder}` with a picture, a LoRA adapter, or both. `generate()` starts one engine (`vllm.LLM`) and gives it the prompts. Don't split the prompts into batches yourself: that brings back the waiting vLLM removes. `max_model_len` is set to the longest prompt plus `max_tokens`, counted with the model's own tokenizer (and processor, for pictures). `token_ids` end with the token that stopped the reply when one did, as transformers keeps it. `replies.engine` goes into the job's run.json (labbook's `run.engine(replies.engine)`).
 
-Everything comes back when the whole list is done, so a job that hits its time limit part way writes nothing. Size a job so it finishes.
+### Chunks: keeping what finished
+
+vLLM gives a call's replies back only when the whole call is done, so a job that hits its time limit in one big call loses every reply. With `chunk_size`, the engine gets the prompts that many at a time, each chunk one `llm.generate` call on the same engine, loaded once, and `on_chunk` is called with each chunk's replies as soon as it finishes:
+
+    def write_them_down(chunk):          # a Replies; chunk.start is its first prompt's index
+        for i, reply in enumerate(chunk, chunk.start): ...
+    generate(prompts, model_folder, 16384, chunk_size=300, on_chunk=write_them_down)
+
+A few hundred prompts a chunk keeps the GPU busy within it; only the last long replies of each chunk run with the GPU part empty. The project writes each chunk to its results file as it comes, so a job that is stopped keeps every chunk that finished. Without `chunk_size`, everything comes in one call, as before.
+
+### Adapters
+
+A prompt's `"adapter"` is a folder vLLM can load: `adapter_config.json` and `adapter_model.safetensors`, its weights named as vLLM's model names its layers. Prompts with different adapters, and without one, can be mixed in one call. The engine is then started with LoRA on (`enable_lora`), room for every adapter at once (`max_loras`), and `max_lora_rank` the smallest rank vLLM allows that holds the largest adapter (read from `r` and `rank_pattern`).
+
+vLLM matches an adapter's weights to layers by name, and a weight whose name finds no layer is skipped without an error, so an adapter can load and change nothing. Before any reply is made, each adapter is checked: on two of its own prompts, the first token's 20 most likely tokens are scored with the adapter and without it, and some log-probability must move by at least 0.05. If none does, the run stops with an error naming the adapter. What the check found is in `replies.adapter_checks`, for run.json.
+
+An adapter trained on another form of the model (the text model, when vLLM loads the picture-and-text model) names its layers differently. `local_llm.adapters.copy_renamed(adapter, new_folder, renames)` makes a copy with the names changed by regular expressions, without torch: only the safetensors header changes, and every weight's bytes are copied as they are. The original is never changed.
+
+For Qwen3.5 (`Qwen3_5ForConditionalGeneration`, vLLM 0.35.0) vLLM can put LoRA on every linear layer of the language model: `q_proj`, `k_proj`, `v_proj` (packed as `qkv_proj`), `o_proj`; the linear-attention layers' `in_proj_qkv` and `in_proj_z` (packed as `in_proj_qkvz`, four slices), `in_proj_b` and `in_proj_a` (packed as `in_proj_ba`), and `out_proj`; and `gate_proj`, `up_proj` (packed as `gate_up_proj`) and `down_proj`. Read from vLLM's source at v0.35.0: `models/qwen3_5.py` (`packed_modules_mapping`), `layers/mamba/gdn/qwen_gdn_linear_attn.py` and `lora/layers/column_parallel_linear.py` (`expand_packed_lora`, which splits a packed adapter like `in_proj_qkv` across the layer's slices). Its weight names are looked up after `hf_to_vllm_mapper`, which turns `model.language_model.` into `language_model.model.`, so an adapter for this model names its layers `base_model.model.model.language_model.layers.N...`.
 
 ## The generation venv
 
 vLLM lives in a venv of its own. introspection's venv is Python 3.10 with torch 2.14.1; vLLM 0.35.0 needs Python 3.11 or newer and pins torch 2.14.0, so the two can't share one venv. The job runs in the project's venv as before. `generate()` writes the prompts (pictures as PNG, which keeps every pixel) to a temporary folder and runs `local_llm/vllm_engine.py` on it with the generation venv's Python, then reads the replies back.
 
-Two settings, both environment variables of the job:
+Two settings, both environment variables of the job. labbook can set them once for a project (its project.env lists which of its settings go into every job, as `JOB_ENV`; labbook's README):
 
 - `LOCAL_LLM_VLLM_VENV`: the generation venv's path. Required when the job's own Python has no vLLM.
 - `LOCAL_LLM_VLLM_ARGS` (optional): more arguments for `vllm.LLM`, as a JSON object, to tune the engine without a code change, e.g. `{"max_cudagraph_capture_size": 256}`.
@@ -45,12 +63,20 @@ On a login node, once, at a path below scratch (never at or above `/sc/arion/wor
 The script does what a working vLLM setup on Minerva needed:
 
 1. `module load python/3.12.5`, then `unset PYTHONPATH`: the module puts Minerva's own torch (2.4.1) ahead of the venv's.
-2. `python3 -m venv`, `pip install uv`, then `uv pip install vllm==0.35.0 --torch-backend=cu130`. The CUDA build is named outright: `auto` on a login node, which has no GPU, quietly installs the CPU torch. vLLM's release wheels are built for CUDA 13.0, and Minerva's drivers (580) run it.
-3. It stops if the torch it got has no CUDA, then writes `local-llm-venv.json` (module, library folder, versions) and `local-llm-freeze.txt` into the venv.
+2. `python3 -m venv`, `pip install uv`, then `uv pip install vllm==0.35.0` from plain PyPI. PyPI's torch for vLLM 0.35.0 is 2.14.0 built for CUDA 13.0, and Minerva's drivers (580) run it.
+3. It stops if the torch it got has no CUDA, then writes `local-llm-venv.json` (module, library folder, versions, and `torch_backend`: `pypi` or the one named) and `local-llm-freeze.txt` into the venv.
 
-It refuses a path that exists, so it never overwrites. `PYTHON_MODULE`, `VLLM_SPEC` and `TORCH_BACKEND` change its choices. A stable release is expected to be enough: the nightly another project needed earlier was 0.35.0rc1, and 0.35.0 is now out.
+It refuses a path that exists, so it never overwrites. `PYTHON_MODULE`, `VLLM_SPEC` and `TORCH_BACKEND` change its choices. `TORCH_BACKEND=cu130` (or another) has uv take torch from PyTorch's own index for that CUDA build instead of PyPI; never `auto`, which on a login node, with no GPU, quietly installs the CPU torch.
 
-The warning that FlashInfer is disabled is harmless.
+Why plain PyPI (2026-12-11): with vLLM 0.35.0 every `--torch-backend` tried on Minerva failed to resolve. `cu130` stopped on "no version of torchaudio==2.11.1" (vLLM depends on torchaudio==2.11.1), `cu129` and `cu128` on torch==2.14.0, and `cu126` on torchaudio. Plain PyPI resolved to torch 2.14.0+cu130 and works: a venv built that way by hand at `/sc/arion/scratch/patila06/venvs/local-llm-vllm-pypi` reports torch_cuda 13.0 and vllm 0.35.0, and ran the first trial.
+
+A stable release is expected to be enough: the nightly another project needed earlier was 0.35.0rc1, and 0.35.0 is now out.
+
+The warning that FlashInfer is disabled is harmless: vLLM then uses its other kernels. `vllm download-kernels`, run once in the venv on a login node, may download FlashInfer's kernels and turn it on; nothing here needs it.
+
+### Updating local-llm in a venv
+
+A project's venv installs local-llm by commit, with `--no-deps`. When the pin moves to a new commit and the package's version number (`0.1.0` in pyproject.toml) stays the same, `pip install --no-deps -r requirements.txt` sees the version it already has and leaves the old code in place. Install it with `pip install --force-reinstall --no-deps "local-llm @ git+https://github.com/anuragrpatil23/local-llm.git@<commit>"`, so the new commit's code replaces it.
 
 ## LSF
 
