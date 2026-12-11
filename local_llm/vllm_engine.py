@@ -5,11 +5,17 @@ place at once for the next prompt, so a long reply never holds up a batch of sho
 why the caller hands over every prompt at once and nothing here splits them into small batches.
 
 The one exception is chunks. vLLM gives a generate call's replies back only when the whole call
-is done, so a job that hits its time limit would lose every reply. With chunk_size, the prompts
-go to the engine in chunks of that many (a few hundred), each one llm.generate call on the same
-engine, and each chunk's replies are handed back as soon as it finishes, so the caller can write
-them down. A chunk is large enough that the GPU stays busy within it; only its last few long
-replies run with the GPU part empty.
+is done, so a job that hits its time limit would lose every reply. With chunk_size, the replies
+are handed back in chunks of that many (a few hundred), each as soon as all of its replies are
+in, so the caller can write them down. The prompts themselves go to the engine as one stream
+(2026-12-11): llm.enqueue adds them, a chunk at a time, and the engine's own step() loop runs
+them, so the next chunk's prompts are already in the engine while the last long replies of the
+one before finish, and the GPU never drains at a chunk's end. At least AHEAD prompts (2,048,
+LOCAL_LLM_VLLM_AHEAD) are kept in the engine while any are left to add; a reply that finishes
+early waits, kept in memory, until every reply before it in its chunk is in, so chunks are
+handed back in order, each in the prompts' order. Before, each chunk was its own llm.generate
+call, and the GPU sat part empty at the end of every chunk while its longest reply finished
+(pack-b2f826: 8 chunks of 256 one after another). LOCAL_LLM_VLLM_STREAM=0 goes back to that.
 
 A prompt may name a LoRA adapter (a folder vLLM can load: adapter_config.json and
 adapter_model.safetensors, its weights named as vLLM's model names its layers). The engine is
@@ -65,6 +71,11 @@ LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
 # what a prompt of a request may set for itself, over the request's own settings: a pack
 # (local_llm.pack) puts several requests, each with its own reply limit, into one engine
 PROMPT_SAMPLING = ("max_tokens", "temperature", "stop_token_ids")
+# the stream (chunks): how many prompts to keep in the engine at least, and the setting that
+# turns the stream off (one llm.generate call per chunk, as before 2026-12-11)
+AHEAD_ENV = "LOCAL_LLM_VLLM_AHEAD"
+AHEAD = 2048
+STREAM_ENV = "LOCAL_LLM_VLLM_STREAM"
 ADAPTER_CHECK_PROMPTS = 2
 ADAPTER_CHECK_TOP = 20
 ADAPTER_MIN_DIFFERENCE = 0.05
@@ -337,7 +348,9 @@ def chunk_starts(count, chunk_size):
 
 
 def chunks(llm, prompts, sampling, requests, chunk_size=None, room=None):
-    """Generate the replies a chunk at a time, one generate call per chunk on the same engine.
+    """Generate the replies and hand them back a chunk at a time, in order (the module's
+    docstring): one stream of requests in the engine (stream), or, with LOCAL_LLM_VLLM_STREAM=0
+    or a vLLM without LLM.enqueue, one generate call per chunk (one_call_per_chunk).
 
     room is the engine's max_model_len when it was not worked out from these prompts (an engine
     started early, before they existed: local_llm.pack). vLLM would then cut a reply short where
@@ -347,16 +360,79 @@ def chunks(llm, prompts, sampling, requests, chunk_size=None, room=None):
     Yields:
         (start, replies): the index of the chunk's first prompt, and its replies in order.
     """
+    streamed = os.environ.get(STREAM_ENV, "1") != "0" and hasattr(llm, "enqueue")
+    each = stream if streamed else one_call_per_chunk
+    for first, part, outputs in each(llm, prompts, sampling, requests, chunk_size):
+        if room:
+            check_room(part, outputs, sampling.defaults["max_tokens"], room, first)
+        yield first, [reply_of(o) for o in outputs]
+
+
+def one_call_per_chunk(llm, prompts, sampling, requests, chunk_size):
+    """Each chunk its own llm.generate call: yields (start, its prompts, vLLM's outputs)."""
     starts, step = chunk_starts(len(prompts), chunk_size)
     for first in starts:
         part = prompts[first : first + step]
         named = [requests.get(p.get("adapter")) for p in part]
         lora = named if any(named) else None
-        params = sampling.of(part)
-        outputs = llm.generate([vllm_input(p) for p in part], params, lora_request=lora)
-        if room:
-            check_room(part, outputs, sampling.defaults["max_tokens"], room, first)
-        yield first, [reply_of(o) for o in outputs]
+        outputs = llm.generate([vllm_input(p) for p in part], sampling.of(part), lora_request=lora)
+        yield first, part, outputs
+
+
+def ahead():
+    """How many prompts the stream keeps in the engine at least (LOCAL_LLM_VLLM_AHEAD)."""
+    return int(os.environ.get(AHEAD_ENV) or AHEAD)
+
+
+def external_id(request_id):
+    """The id LLM.enqueue numbered a request with: vLLM gives it back with "-<8 characters>"
+    added (its internal id), and a RequestOutput carries the number alone."""
+    return str(request_id).split("-", 1)[0]
+
+
+def stream(llm, prompts, sampling, requests, chunk_size):
+    """Every prompt in one stream of requests on the engine; yields (start, its prompts, vLLM's
+    outputs) for each chunk as soon as it and every chunk before it are whole.
+
+    Chunks are added with llm.enqueue (each prompt with its own sampling settings and LoRA
+    request, exactly as a generate call would take them) whenever fewer than ahead() prompts
+    are in the engine, and llm.llm_engine.step() runs them, as LLM.generate's own loop does.
+    """
+    starts, step = chunk_starts(len(prompts), chunk_size)
+    keep = max(ahead(), 2 * step)
+    engine = llm.llm_engine
+    index = {}  # the number enqueue gave each prompt: its index in prompts
+    done = {}  # index: vLLM's output, until its chunk is handed back
+    added = finished = handed = 0  # chunks added, replies in, chunks handed back
+    while handed < len(starts):
+        while added < len(starts) and added * step - finished < keep:
+            first = starts[added]
+            part = prompts[first : first + step]
+            named = [requests.get(p.get("adapter")) for p in part]
+            lora = named if any(named) else None
+            ids = llm.enqueue(
+                [vllm_input(p) for p in part], sampling.of(part), lora_request=lora, use_tqdm=False
+            )
+            if len(ids) != len(part):
+                raise RuntimeError(f"vLLM took {len(ids)} of the {len(part)} prompts given")
+            for n, request_id in enumerate(ids):
+                index[external_id(request_id)] = first + n
+            added += 1
+        if not engine.has_unfinished_requests():
+            raise RuntimeError(
+                f"the engine has no request left, with {len(prompts) - finished} replies missing"
+            )
+        for output in engine.step():
+            if output.finished:
+                done[index.pop(external_id(output.request_id))] = output
+                finished += 1
+        while handed < len(starts):
+            first = starts[handed]
+            last = min(first + step, len(prompts))
+            if any(n not in done for n in range(first, last)):
+                break
+            yield first, prompts[first:last], [done.pop(n) for n in range(first, last)]
+            handed += 1
 
 
 def check_room(part, outputs, max_tokens, room, first):

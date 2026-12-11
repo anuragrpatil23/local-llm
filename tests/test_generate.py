@@ -43,7 +43,7 @@ class InProcess(unittest.TestCase):
         prompts = ["one two", "three four five", "six"]
         replies = generate(prompts, "/models/qwen", 50, stop_token_ids=[99])
         calls = self.vllm.CALLS
-        self.assertEqual([c["call"] for c in calls], ["init", "generate"])
+        self.assertEqual([c["call"] for c in calls], ["init", "enqueue"])
         self.assertEqual(calls[1]["prompts"], prompts)
         self.assertEqual([r.text for r in replies], ["ONE TWO", "THREE FOUR FIVE", "SIX"])
         self.assertEqual(replies.engine, {"name": "vllm", "version": "0.0.fake"})
@@ -91,13 +91,14 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.vllm.CALLS, [])
 
     def test_chunks_are_handed_back_in_order(self):
-        """chunk_size 2 of 5 prompts: three generate calls on one engine, each chunk handed to
-        on_chunk as it finishes, with where it starts and the engine."""
+        """chunk_size 2 of 5 prompts: added to one engine's stream a chunk at a time, each chunk
+        handed to on_chunk once whole (the fake finishes later replies first), in order, with
+        where it starts and the engine."""
         seen = []
         prompts = ["a", "b", "c", "d", "e"]
         replies = generate(prompts, "m", 5, chunk_size=2, on_chunk=seen.append)
         calls = self.vllm.CALLS
-        self.assertEqual([c["call"] for c in calls], ["init"] + ["generate"] * 3)
+        self.assertEqual([c["call"] for c in calls], ["init"] + ["enqueue"] * 3)
         self.assertEqual([c["prompts"] for c in calls[1:]], [["a", "b"], ["c", "d"], ["e"]])
         self.assertEqual([chunk.start for chunk in seen], [0, 2, 4])
         self.assertEqual(
@@ -110,7 +111,7 @@ class InProcess(unittest.TestCase):
     def test_without_chunk_size_one_call(self):
         seen = []
         generate(["a", "b", "c"], "m", 5, on_chunk=seen.append)
-        self.assertEqual([c["call"] for c in self.vllm.CALLS], ["init", "generate"])
+        self.assertEqual([c["call"] for c in self.vllm.CALLS], ["init", "enqueue"])
         self.assertEqual([len(chunk) for chunk in seen], [3])
 
     def test_adapters_per_prompt(self):
@@ -140,7 +141,8 @@ class InProcess(unittest.TestCase):
                 (["c"], ["adapter-2"]),
             ],
         )
-        self.assertEqual(generates[4]["loras"], ["adapter-1", None, "adapter-2", "adapter-1"])
+        enqueued = [c for c in self.vllm.CALLS if c["call"] == "enqueue"]
+        self.assertEqual(enqueued[0]["loras"], ["adapter-1", None, "adapter-2", "adapter-1"])
         self.assertEqual(replies[0].text, "A +lora adapter-1")
         self.assertEqual(replies[1].text, "B")
         self.assertEqual(replies.adapter_checks[one], {"prompts": 2, "largest_difference": 1.0})
@@ -165,6 +167,121 @@ def make_adapter(folder, name, rank, effect=None):
         with open(os.path.join(path, "fake-effect.txt"), "w", encoding="utf-8") as f:
             f.write(str(effect))
     return path
+
+
+class Stream(unittest.TestCase):
+    """vllm_engine.chunks on a mocked vLLM 0.35 (LLM.enqueue and llm_engine.step): one stream of
+    requests, handed back in chunks, in order, each prompt with its own limits and adapter."""
+
+    class Params:  # pylint: disable=too-few-public-methods
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class Output:  # pylint: disable=too-few-public-methods
+        def __init__(self, request_id, prompt):
+            self.request_id, self.finished, self.prompt = request_id, True, prompt
+            done = mock.Mock(text=prompt.upper(), token_ids=[1], finish_reason="length")
+            done.stop_reason = None
+            self.outputs = [done]
+
+    class LLM:
+        """Finishes two requests a step, the newest first, so later replies come in first."""
+
+        def __init__(self, events):
+            self.events, self.waiting, self.number = events, [], 0
+            self.llm_engine = self
+
+        def enqueue(self, inputs, params, lora_request=None, use_tqdm=True):
+            assert use_tqdm is False
+            ids = []
+            for n, given in enumerate(inputs):
+                self.number += 1
+                ids.append(f"{self.number}-abcd1234")
+                lora = lora_request[n] if isinstance(lora_request, list) else lora_request
+                each = params[n] if isinstance(params, list) else params
+                self.waiting.append((str(self.number), given["prompt"]))
+                self.events.append(
+                    (
+                        "add",
+                        given["prompt"],
+                        each.kwargs["max_tokens"],
+                        each.kwargs.get("stop_token_ids"),
+                        lora,
+                    )
+                )
+            return ids
+
+        def has_unfinished_requests(self):
+            return bool(self.waiting)
+
+        def step(self):
+            done, self.waiting = self.waiting[-2:], self.waiting[:-2]
+            return [Stream.Output(rid, prompt) for rid, prompt in reversed(done)]
+
+    def run_stream(self, prompts, chunk_size, ahead):
+        from local_llm import vllm_engine  # pylint: disable=import-outside-toplevel
+
+        events = []
+        llm = self.LLM(events)
+        sampling = vllm_engine.Sampling(self.Params, max_tokens=5, temperature=0.0)
+        with mock.patch.dict(os.environ, {vllm_engine.AHEAD_ENV: str(ahead)}):
+            for first, replies in vllm_engine.chunks(
+                llm, prompts, sampling, {"/lora": "LORA"}, chunk_size
+            ):
+                events.append(("chunk", first, [r["text"] for r in replies]))
+        return events
+
+    def test_chunks_in_order_with_their_own_limits(self):
+        prompts = [
+            {"prompt": "a", "image": None, "max_tokens": 7, "stop_token_ids": [9]},
+            {"prompt": "b", "image": None, "adapter": "/lora"},
+            {"prompt": "c", "image": None, "max_tokens": 3},
+            {"prompt": "d", "image": None},
+            {"prompt": "e", "image": None, "adapter": "/lora", "max_tokens": 40},
+        ]
+        events = self.run_stream(prompts, chunk_size=2, ahead=1)
+        added = [e[1:] for e in events if e[0] == "add"]
+        self.assertEqual(
+            added,
+            [
+                ("a", 7, [9], None),
+                ("b", 5, None, "LORA"),
+                ("c", 3, None, None),
+                ("d", 5, None, None),
+                ("e", 40, None, "LORA"),
+            ],
+        )
+        chunks = [e[1:] for e in events if e[0] == "chunk"]
+        self.assertEqual(chunks, [(0, ["A", "B"]), (2, ["C", "D"]), (4, ["E"])])
+
+    def test_the_next_chunk_is_in_before_the_last_one_ends(self):
+        """With room for the next chunk, it is added before the one before is handed back, so
+        the engine never empties at a chunk's end."""
+        prompts = [{"prompt": c, "image": None} for c in "abcdef"]
+        events = self.run_stream(prompts, chunk_size=2, ahead=4)
+        order = [e[1] if e[0] == "add" else f"chunk {e[1]}" for e in events]
+        self.assertLess(order.index("c"), order.index("chunk 0"))
+        self.assertLess(order.index("e"), order.index("chunk 2"))
+        self.assertEqual(
+            [e[2] for e in events if e[0] == "chunk"], [["A", "B"], ["C", "D"], ["E", "F"]]
+        )
+
+    def test_stream_off_is_one_generate_call_per_chunk(self):
+        from local_llm import vllm_engine  # pylint: disable=import-outside-toplevel
+
+        llm = mock.Mock()
+        llm.generate.side_effect = lambda inputs, params, lora_request=None: [
+            self.Output(str(n), i["prompt"]) for n, i in enumerate(inputs)
+        ]
+        sampling = vllm_engine.Sampling(self.Params, max_tokens=5)
+        prompts = [{"prompt": c, "image": None} for c in "abc"]
+        with mock.patch.dict(os.environ, {vllm_engine.STREAM_ENV: "0"}):
+            got = list(vllm_engine.chunks(llm, prompts, sampling, {}, 2))
+        self.assertEqual(
+            [(f, [r["text"] for r in rs]) for f, rs in got], [(0, ["A", "B"]), (2, ["C"])]
+        )
+        self.assertEqual(llm.generate.call_count, 2)
+        llm.enqueue.assert_not_called()
 
 
 class Refusals(unittest.TestCase):
@@ -242,7 +359,7 @@ class InVenv(unittest.TestCase):
         self.assertEqual(replies[0].token_ids, [0, 1, 99])
         self.assertEqual(replies.engine, {"name": "vllm", "version": "0.0.fake"})
         self.assertEqual(replies.engine_args["max_model_len"], 101 + 20)
-        self.assertEqual([c["call"] for c in self.calls()], ["init", "generate"])
+        self.assertEqual([c["call"] for c in self.calls()], ["init", "enqueue"])
 
     def test_child_environment(self):
         generate(["x"], "m", 5)
@@ -260,7 +377,7 @@ class InVenv(unittest.TestCase):
         )
         self.assertEqual(seen[1].engine, {"name": "vllm", "version": "0.0.fake"})
         self.assertEqual(len(replies), 3)
-        self.assertEqual([c["call"] for c in self.calls()], ["init", "generate", "generate"])
+        self.assertEqual([c["call"] for c in self.calls()], ["init", "enqueue", "enqueue"])
 
     def test_chunks_finished_before_a_failure_are_kept(self):
         """The engine fails on its second chunk: the first was already handed over."""

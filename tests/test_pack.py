@@ -124,7 +124,7 @@ class Pack(InVenv):
         self.assertTrue(answered)
         calls = self.calls()
         # the engine's chunks are the smallest any job asked for: one prompt
-        self.assertEqual([c["call"] for c in calls], ["init"] + ["generate"] * 5)
+        self.assertEqual([c["call"] for c in calls], ["init"] + ["enqueue"] * 5)
         self.assertEqual(calls[0]["kwargs"]["max_model_len"], 2 + 40)
         self.assertEqual([p for c in calls[1:] for p in c["prompts"]], ["a", "b", "c", "d e", "f"])
         limits = [p["max_tokens"] for c in calls[1:] for p in c["each_params"]]

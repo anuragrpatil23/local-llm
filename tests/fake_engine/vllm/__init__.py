@@ -9,6 +9,13 @@ adapter by the number in its folder's fake-effect.txt (1.0 when there is none). 
 when set, is a file each call is appended to as JSON. FAKE_VLLM_LOAD_SECONDS makes starting
 the engine take that long. Each output's prompt_token_ids has one token per word, and 100 for a
 picture, as the stand-in for transformers counts them.
+
+LLM.enqueue and llm_engine.step() stand in for vLLM 0.35's stream: enqueue logs a call shaped as
+generate's ("call": "enqueue") and gives each prompt an id "<n>-fake1234", as vLLM gives its
+internal ids; step() gives back a few finished requests at a time, the later ones first, with
+request_id the number alone, so replies finish out of order as they do on a GPU. An enqueue past
+FAKE_VLLM_FAIL_AFTER calls makes the step that reaches its requests fail, as an engine failing
+part way through.
 """
 
 import json
@@ -68,12 +75,33 @@ class LLM:
         time.sleep(float(os.environ.get("FAKE_VLLM_LOAD_SECONDS") or 0))
         _log({"call": "init", "kwargs": kwargs})
         self.calls = 0
+        self.llm_engine = _Engine()
+        self.counter = 0
+
+    def enqueue(self, inputs, params, lora_request=None, use_tqdm=True):  # pylint: disable=W0613
+        self.calls += 1
+        limit = int(os.environ.get("FAKE_VLLM_FAIL_AFTER") or 0)
+        failing = bool(limit and self.calls > limit)
+        outputs = [] if failing else self._answer(inputs, params, lora_request, "enqueue")
+        ids = []
+        for n in range(len(inputs)):
+            self.counter += 1
+            ids.append(f"{self.counter}-fake1234")
+            output = None if failing else outputs[n]
+            if output is not None:
+                output.request_id = str(self.counter)
+                output.finished = True
+            self.llm_engine.pending.append(output)
+        return ids
 
     def generate(self, inputs, params, lora_request=None, use_tqdm=True):  # pylint: disable=W0613
         self.calls += 1
         limit = int(os.environ.get("FAKE_VLLM_FAIL_AFTER") or 0)
         if limit and self.calls > limit:
             raise RuntimeError("the fake engine stops here")
+        return self._answer(inputs, params, lora_request, "generate")
+
+    def _answer(self, inputs, params, lora_request, call):
         loras = lora_request if isinstance(lora_request, list) else [lora_request] * len(inputs)
         sizes = [
             list(i["multi_modal_data"]["image"].size) if "multi_modal_data" in i else None
@@ -83,7 +111,7 @@ class LLM:
         params = params[0] if isinstance(params, list) else params
         _log(
             {
-                "call": "generate",
+                "call": call,
                 "prompts": [i["prompt"] for i in inputs],
                 "images": sizes,
                 "params": params.kwargs,
@@ -110,3 +138,23 @@ class LLM:
             else:
                 out.append(_Output(_Done(text, [n, n + 1, n + 2], "length", None), seen))
         return out
+
+
+class _Engine:
+    """llm.llm_engine: the requests enqueued, finished a few at a time, the later ones first."""
+
+    STEP = 3
+
+    def __init__(self):
+        self.pending = []
+
+    def has_unfinished_requests(self):
+        return bool(self.pending)
+
+    def step(self):
+        if self.pending[0] is None:
+            raise RuntimeError("the fake engine stops here")
+        take = self.pending.index(None) if None in self.pending else len(self.pending)
+        take = min(take, self.STEP)
+        taken, self.pending = self.pending[:take], self.pending[take:]
+        return list(reversed(taken))

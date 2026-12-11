@@ -24,13 +24,15 @@ Each prompt is its text with the chat template already applied, or a dict `{"pro
 
 ### Chunks: keeping what finished
 
-vLLM gives a call's replies back only when the whole call is done, so a job that hits its time limit in one big call loses every reply. With `chunk_size`, the engine gets the prompts that many at a time, each chunk one `llm.generate` call on the same engine, loaded once, and `on_chunk` is called with each chunk's replies as soon as it finishes:
+vLLM gives a call's replies back only when the whole call is done, so a job that hits its time limit in one big call loses every reply. With `chunk_size`, the replies come back that many at a time: `on_chunk` is called with each chunk's replies as soon as all of them are in, chunk after chunk in order:
 
     def write_them_down(chunk):          # a Replies; chunk.start is its first prompt's index
         for i, reply in enumerate(chunk, chunk.start): ...
     generate(prompts, model_folder, 16384, chunk_size=300, on_chunk=write_them_down)
 
-A few hundred prompts a chunk keeps the GPU busy within it; only the last long replies of each chunk run with the GPU part empty. The project writes each chunk to its results file as it comes, so a job that is stopped keeps every chunk that finished. Without `chunk_size`, everything comes in one call, as before.
+The project writes each chunk to its results file as it comes, so a job that is stopped keeps every chunk that finished. Without `chunk_size`, everything comes back at once, as before.
+
+How the prompts reach the engine (2026-12-11). Until then each chunk was its own `llm.generate` call, one after another. A call ends only when its longest reply ends, so at the end of every chunk the GPU ran part empty while a few long replies finished; pack-b2f826 generated 1,964 prompts in 8 chunks of 256 this way and its GPU was 32% busy. Now the prompts go to the engine as one stream, through vLLM 0.35's `LLM.enqueue` (which adds prompts as `generate` would, each with its own sampling settings and LoRA request) and the engine's own `llm_engine.step()` loop, the loop `generate` itself runs. Prompts are added a chunk at a time, whenever fewer than 2,048 (`LOCAL_LLM_VLLM_AHEAD`, and at least two chunks) are in the engine, so the next chunk is already running while the last replies of the one before finish. A reply that finishes before the ones ahead of it waits in memory until its chunk is whole; chunks are handed back in order, each in the prompts' order, so what is written, and where, is as before. `LOCAL_LLM_VLLM_STREAM=0` goes back to one `generate` call a chunk.
 
 ### Adapters
 
