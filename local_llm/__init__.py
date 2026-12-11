@@ -14,9 +14,10 @@ local_llm.adapters copies an adapter with its weights renamed, for an engine tha
 model's layers differently from the model it was trained on.
 
 On Minerva the engine is vLLM, in its own venv (docs/minerva.md). local_llm.generation says how
-the venv is found.
+the venv is found. In a pack (LOCAL_LLM_PACK_DIR set, by labbook for each job of a pack),
+generate() starts no engine: one engine answers several jobs' requests together (local_llm.pack).
 """
 
-from local_llm.generation import VENV_ENV, Replies, Reply, generate
+from local_llm.generation import PACK_ENV, VENV_ENV, Replies, Reply, generate
 
-__all__ = ["generate", "Reply", "Replies", "VENV_ENV"]
+__all__ = ["generate", "Reply", "Replies", "VENV_ENV", "PACK_ENV"]

@@ -8,6 +8,9 @@ torch 2.14.1 on Python 3.10; vLLM 0.35.0 pins torch 2.14.0 and needs Python 3.11
 vLLM can live in a venv of its own, the generation venv, built by
 scripts/minerva/build-vllm-venv.sh. Where it runs:
 
+    LOCAL_LLM_PACK_DIR set        a pack (local_llm.pack): the request is handed in to that
+                                  folder, and one engine, started once for every job in the
+                                  pack, answers it there; no engine is started here
     LOCAL_LLM_VLLM_VENV set       the generation venv's Python runs vllm_engine.py on the
                                   request, as a child process (unless this Python is that venv's)
     not set, vLLM importable here in this process
@@ -36,6 +39,13 @@ from local_llm import vllm_engine
 
 BACKENDS = ("vllm",)
 VENV_ENV = "LOCAL_LLM_VLLM_VENV"
+# a pack's exchange folder for this process (labbook sets it for each job of a pack)
+PACK_ENV = "LOCAL_LLM_PACK_DIR"
+# in a request folder handed in to a pack: written last by the caller (the request is whole),
+# then by the pack's server when every chunk is written, or when the engine stopped (with why)
+READY = "ready"
+DONE = "done"
+FAILED = "failed"
 # written into the venv by scripts/minerva/build-vllm-venv.sh
 VENV_RECORD = "local-llm-venv.json"
 # how often the caller looks for the generation venv's finished chunks
@@ -171,7 +181,9 @@ def generate(
             on_chunk(done)
 
     venv = os.environ.get(VENV_ENV, "")
-    if venv and not same_venv(venv):
+    if os.environ.get(PACK_ENV):
+        run_in_pack(os.environ[PACK_ENV], prompts, settings, chunk_size, take)
+    elif venv and not same_venv(venv):
         run_in_venv(venv, prompts, settings, chunk_size, take)
     elif importlib.util.find_spec("vllm") is not None:
         vllm_engine.run(prompts, chunk_size=chunk_size, on_chunk=take, **settings)
@@ -211,15 +223,22 @@ def child_env(venv):
 
 
 def write_request(folder, prompts, settings, chunk_size=None):
-    """Write request.json, with each picture as a PNG in images/ (lossless, so the same pixels)."""
+    """Write request.json, with each picture as a PNG in images/ (lossless, so the same pixels).
+
+    A picture given as a path (a pack's, already on disk as a PNG) is named by that path and not
+    copied. A prompt's own sampling settings (a pack's) are kept with it.
+    """
     os.makedirs(os.path.join(folder, "images"))
     listed = []
     for i, p in enumerate(prompts):
         name = None
-        if p["image"] is not None:
+        if isinstance(p["image"], str):
+            name = os.path.abspath(p["image"])
+        elif p["image"] is not None:
             name = os.path.join("images", f"{i}.png")
             p["image"].save(os.path.join(folder, name), format="PNG")
-        listed.append({"prompt": p["prompt"], "image": name, "adapter": p["adapter"]})
+        own = {k: p[k] for k in vllm_engine.PROMPT_SAMPLING if p.get(k) is not None}
+        listed.append({"prompt": p["prompt"], "image": name, "adapter": p["adapter"], **own})
     request = {"prompts": listed, "settings": settings, "chunk_size": chunk_size}
     with open(os.path.join(folder, vllm_engine.REQUEST), "w", encoding="utf-8") as f:
         json.dump(request, f)
@@ -241,9 +260,23 @@ def read_finished_chunks(folder, starts, delivered, take):
     return delivered
 
 
-def run_in_venv(venv, prompts, settings, chunk_size, take):
+def engine_seen(folder, on_engine):
+    """Call on_engine with engine.json once the child has written it; give None once called,
+    else on_engine, to be called later."""
+    path = os.path.join(folder, vllm_engine.ENGINE)
+    if on_engine is None or not os.path.exists(path):
+        return on_engine
+    with open(path, encoding="utf-8") as f:
+        on_engine(json.load(f))
+    return None
+
+
+def run_in_venv(
+    venv, prompts, settings, chunk_size, take, on_engine=None
+):  # pylint: disable=too-many-arguments
     """Run vllm_engine.py in the generation venv on the prompts, handing each finished chunk
-    to take(start, replies, engine info) while it runs."""
+    to take(start, replies, engine info) while it runs; on_engine(info), when given, is called
+    once the engine has started and checked its adapters."""
     python = os.path.join(venv, "bin", "python")
     if not os.path.exists(python):
         raise RuntimeError(f"{VENV_ENV}={venv} has no bin/python")
@@ -254,15 +287,50 @@ def run_in_venv(venv, prompts, settings, chunk_size, take):
             delivered = 0
             try:
                 while child.poll() is None:
+                    on_engine = engine_seen(folder, on_engine)
                     delivered = read_finished_chunks(folder, starts, delivered, take)
                     time.sleep(POLL_SECONDS)
             finally:
                 if child.poll() is None:  # stopped from here (an error in take, a signal)
                     child.kill()
                     child.wait()
+            engine_seen(folder, on_engine)
             delivered = read_finished_chunks(folder, starts, delivered, take)
         if child.returncode != 0:
             raise RuntimeError(
                 f"vLLM in {venv} stopped with exit status {child.returncode} after "
                 f"{delivered} of {len(starts)} chunks"
             )
+
+
+def run_in_pack(pack_dir, prompts, settings, chunk_size, take):
+    """Hand the request in to a pack and hand each chunk to take as the pack's server writes it.
+
+    The request goes in a folder of its own under pack_dir, written as for the generation venv
+    (request.json and the pictures), with READY written last. The server (local_llm.pack) puts
+    it into one engine with the other jobs' requests and writes this request's chunks, at this
+    request's own chunk_size, into the same folder, then DONE; or FAILED, holding why, when the
+    engine stopped.
+    """
+    os.makedirs(pack_dir, exist_ok=True)
+    folder = tempfile.mkdtemp(prefix="request-", dir=pack_dir)
+    write_request(folder, prompts, settings, chunk_size)
+    with open(os.path.join(folder, READY), "w", encoding="utf-8") as f:
+        f.write(f"{len(prompts)}\n")
+    starts, _ = vllm_engine.chunk_starts(len(prompts), chunk_size)
+    delivered = 0
+    while True:
+        delivered = read_finished_chunks(folder, starts, delivered, take)
+        if delivered == len(starts):
+            return
+        ended = [name for name in (FAILED, DONE) if os.path.exists(os.path.join(folder, name))]
+        if ended:
+            delivered = read_finished_chunks(folder, starts, delivered, take)
+            if delivered == len(starts):
+                return
+            with open(os.path.join(folder, ended[0]), encoding="utf-8") as f:
+                why = f.read().strip() or "no reason given"
+            raise RuntimeError(
+                f"the pack's engine stopped after {delivered} of {len(starts)} chunks: {why}"
+            )
+        time.sleep(POLL_SECONDS)

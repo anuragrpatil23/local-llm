@@ -73,12 +73,15 @@ class LLM:
             list(i["multi_modal_data"]["image"].size) if "multi_modal_data" in i else None
             for i in inputs
         ]
+        each = params if isinstance(params, list) else None
+        params = params[0] if isinstance(params, list) else params
         _log(
             {
                 "call": "generate",
                 "prompts": [i["prompt"] for i in inputs],
                 "images": sizes,
                 "params": params.kwargs,
+                "each_params": [p.kwargs for p in each] if each else None,
                 "loras": [l.lora_name if l else None for l in loras],
                 "env": {
                     k: os.environ.get(k) for k in ("PYTHONPATH", "LD_LIBRARY_PATH", "VIRTUAL_ENV")
